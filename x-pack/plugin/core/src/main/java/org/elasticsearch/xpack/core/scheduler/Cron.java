@@ -13,6 +13,7 @@ import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.time.DayOfWeek;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -212,9 +213,8 @@ public class Cron implements ToXContentFragment {
     private static final int MONTH = 4;
     private static final int DAY_OF_WEEK = 5;
     private static final int YEAR = 6;
-    private static final int ALL_SPEC_INT = 99; // '*'
-    private static final int NO_SPEC_INT = 98; // '?'
-    private static final Integer ALL_SPEC = ALL_SPEC_INT;
+    private static final int ALL_SPEC_INT = -2; // '*'
+    private static final int NO_SPEC_INT = -3; // '?'
     private static final Integer NO_SPEC = NO_SPEC_INT;
 
     private static final Map<String, Integer> MONTH_MAP = Map.ofEntries(
@@ -235,6 +235,7 @@ public class Cron implements ToXContentFragment {
     private static final Map<String, Integer> DAY_MAP = Map.of("SUN", 1, "MON", 2, "TUE", 3, "WED", 4, "THU", 5, "FRI", 6, "SAT", 7);
 
     private final String expression;
+    private final boolean[] wildcardFields = new boolean[YEAR + 1];
 
     private ZoneId timeZone;
 
@@ -259,6 +260,9 @@ public class Cron implements ToXContentFragment {
     public Cron(String expression, ZoneId timeZone) {
         this.timeZone = timeZone;
         assert expression != null : "cron expression cannot be null";
+        if (expression.chars().anyMatch(c -> c > 0x7f)) {
+            throw illegalArgument("cron expression [{}] must contain only ASCII characters", expression);
+        }
         this.expression = expression.toUpperCase(Locale.ROOT);
         try {
             buildExpression(this.expression);
@@ -307,7 +311,8 @@ public class Cron implements ToXContentFragment {
     public long getNextValidTimeAfter(final long time) {
 
         LocalDateTime afterTimeLdt = LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(time), timeZone).plusSeconds(1);
-        LocalDateTimeLegacyWrapper cl = new LocalDateTimeLegacyWrapper(afterTimeLdt.with(ChronoField.MILLI_OF_SECOND, 0));
+        LocalDateTime firstValidTime = afterTimeLdt.with(ChronoField.MILLI_OF_SECOND, 0);
+        LocalDateTimeLegacyWrapper cl = new LocalDateTimeLegacyWrapper(firstValidTime);
 
         boolean gotOne = false;
         // loop until we've computed the next time, or we've past the endTime
@@ -443,34 +448,23 @@ public class Cron implements ToXContentFragment {
                     t = day;
                     day = daysOfMonth.first();
 
-                    LocalDateTimeLegacyWrapper tcal = new LocalDateTimeLegacyWrapper(LocalDateTime.now(timeZone));
-                    tcal.setSecond(0);
-                    tcal.setMinute(0);
-                    tcal.setHour(0);
-                    tcal.setDayOfMonth(day);
-                    tcal.setMonth(mon - 1);
-                    tcal.setYear(cl.getYear());
-
+                    LocalDateTime candidate = cl.getLocalDateTime().withDayOfMonth(1).plusDays(day - 1);
                     int ldom = getLastDayOfMonth(mon, cl.getYear());
-                    int dow = tcal.getDayOfWeek();
+                    DayOfWeek dow = candidate.getDayOfWeek();
 
-                    if (dow == Calendar.SATURDAY && day == 1) {
+                    if (dow == DayOfWeek.SATURDAY && day == 1) {
                         day += 2;
-                    } else if (dow == Calendar.SATURDAY) {
+                    } else if (dow == DayOfWeek.SATURDAY) {
                         day -= 1;
-                    } else if (dow == Calendar.SUNDAY && day == ldom) {
+                    } else if (dow == DayOfWeek.SUNDAY && day == ldom) {
                         day -= 2;
-                    } else if (dow == Calendar.SUNDAY) {
+                    } else if (dow == DayOfWeek.SUNDAY) {
                         day += 1;
                     }
 
-                    tcal.setSecond(sec);
-                    tcal.setMinute(min);
-                    tcal.setHour(hr);
-                    tcal.setDayOfMonth(day);
-                    tcal.setMonth(mon - 1);
-                    if (tcal.isAfter(afterTimeLdt)) {
-                        day = daysOfMonth.first();
+                    // A day beyond the end of the month rolls into the next month.
+                    if (candidate.getMonthValue() != mon || candidate.withDayOfMonth(day).isBefore(firstValidTime)) {
+                        day = 1;
                         mon++;
                     }
                 } else if (st != null && st.size() != 0) {
@@ -708,22 +702,22 @@ public class Cron implements ToXContentFragment {
         StringBuilder buf = new StringBuilder();
 
         buf.append("seconds: ");
-        buf.append(expressionSetSummary(seconds));
+        buf.append(expressionSetSummary(SECOND));
         buf.append("\n");
         buf.append("minutes: ");
-        buf.append(expressionSetSummary(minutes));
+        buf.append(expressionSetSummary(MINUTE));
         buf.append("\n");
         buf.append("hours: ");
-        buf.append(expressionSetSummary(hours));
+        buf.append(expressionSetSummary(HOUR));
         buf.append("\n");
         buf.append("daysOfMonth: ");
-        buf.append(expressionSetSummary(daysOfMonth));
+        buf.append(expressionSetSummary(DAY_OF_MONTH));
         buf.append("\n");
         buf.append("months: ");
-        buf.append(expressionSetSummary(months));
+        buf.append(expressionSetSummary(MONTH));
         buf.append("\n");
         buf.append("daysOfWeek: ");
-        buf.append(expressionSetSummary(daysOfWeek));
+        buf.append(expressionSetSummary(DAY_OF_WEEK));
         buf.append("\n");
         buf.append("lastdayOfWeek: ");
         buf.append(lastdayOfWeek);
@@ -738,7 +732,7 @@ public class Cron implements ToXContentFragment {
         buf.append(lastdayOfMonth);
         buf.append("\n");
         buf.append("years: ");
-        buf.append(expressionSetSummary(years));
+        buf.append(expressionSetSummary(YEAR));
         buf.append("\n");
 
         return buf.toString();
@@ -835,21 +829,39 @@ public class Cron implements ToXContentFragment {
                 if (exprOn == DAY_OF_MONTH && expr.indexOf('L') != -1 && expr.length() > 1 && expr.contains(",")) {
                     throw illegalArgument("support for specifying 'L' and 'LW' with other days of the month is not implemented");
                 }
+                if (exprOn == DAY_OF_MONTH && expr.indexOf('W') != -1 && expr.contains(",")) {
+                    throw illegalArgument("'W' can only be specified with a single day of the month");
+                }
                 // throw an exception if L is used with other days of the week
                 if (exprOn == DAY_OF_WEEK && expr.indexOf('L') != -1 && expr.length() > 1 && expr.contains(",")) {
                     throw illegalArgument("support for specifying 'L' with other days of the week is not implemented");
                 }
-                if (exprOn == DAY_OF_WEEK && expr.indexOf('#') != -1 && expr.indexOf('#', expr.indexOf('#') + 1) != -1) {
-                    throw illegalArgument("support for specifying multiple \"nth\" days is not implemented.");
+                if (exprOn == DAY_OF_WEEK && expr.indexOf('#') != -1 && expr.contains(",")) {
+                    throw illegalArgument("'#' can only be specified with a single day of the week");
+                }
+                if ((exprOn == DAY_OF_MONTH || exprOn == DAY_OF_WEEK) && expr.indexOf('?') != -1 && expr.contains(",")) {
+                    throw illegalArgument("'?' must be the only value in the day-of-month or day-of-week field");
                 }
 
-                StringTokenizer vTok = new StringTokenizer(expr, ",");
-                while (vTok.hasMoreTokens()) {
-                    String v = vTok.nextToken();
-                    storeExpressionVals(0, v, exprOn);
+                String[] values = expr.split(",", -1);
+                for (String value : values) {
+                    if (value.isEmpty()) {
+                        throw illegalArgument("field [{}] contains an empty list entry", expr);
+                    }
+                    if (value.equals("*") && values.length > 1) {
+                        throw illegalArgument("bare '*' must be the only value in field [{}]", expr);
+                    }
+                    int end = storeExpressionVals(0, value, exprOn);
+                    if (end != value.length()) {
+                        throw illegalArgument("unexpected trailing data in field value [{}] at pos [{}]", value, end);
+                    }
                 }
 
                 exprOn++;
+            }
+
+            if (exprsTok.hasMoreTokens()) {
+                throw illegalArgument("unexpected field [{}] after the year", exprsTok.nextToken());
             }
 
             if (exprOn <= DAY_OF_WEEK) {
@@ -879,49 +891,61 @@ public class Cron implements ToXContentFragment {
 
     private int storeExpressionVals(int pos, String s, int type) throws ElasticsearchParseException {
 
+        int slash = s.indexOf('/', pos);
+        int explicitIncrement = 0;
+        if (slash >= 0) {
+            explicitIncrement = getNumericValue(s, slash + 1);
+            if (explicitIncrement <= 0) {
+                throw illegalArgument("increment [{}] must be positive at pos [{}]", explicitIncrement, slash + 1);
+            }
+        }
+
         int incr = 0;
         int i = skipWhiteSpace(pos, s);
         if (i >= s.length()) {
             return i;
         }
         char c = s.charAt(i);
-        if ((c >= 'A') && (c <= 'Z') && (s.equals("L") == false) && (s.equals("LW") == false) && (s.matches("^L-[0-9]*[W]?") == false)) {
+        if ((c >= 'A') && (c <= 'Z') && (s.equals("L") == false) && (s.equals("LW") == false) && (s.matches("^L-[0-9]+[W]?") == false)) {
             String sub = s.substring(i, i + 3);
+            i += 3;
             int sval = -1;
             int eval = -1;
             if (type == MONTH) {
                 sval = getMonthNumber(sub) + 1;
                 if (sval <= 0) {
-                    throw illegalArgument("invalid Month value [{}] at pos [{}]", sub, i);
+                    throw illegalArgument("invalid Month value [{}] at pos [{}]", sub, i - 3);
                 }
-                if (s.length() > i + 3) {
-                    c = s.charAt(i + 3);
+                if (s.length() > i) {
+                    c = s.charAt(i);
                     if (c == '-') {
-                        i += 4;
+                        i++;
                         sub = s.substring(i, i + 3);
                         eval = getMonthNumber(sub) + 1;
                         if (eval <= 0) {
                             throw illegalArgument("invalid Month value [{}] at pos [{}]", sub, i);
                         }
+                        i += 3;
                     }
                 }
             } else if (type == DAY_OF_WEEK) {
                 sval = getDayOfWeekNumber(sub);
                 if (sval < 0) {
-                    throw illegalArgument("invalid Day-of-Week value [{}] at pos [{}]", sub, i);
+                    throw illegalArgument("invalid Day-of-Week value [{}] at pos [{}]", sub, i - 3);
                 }
-                if (s.length() > i + 3) {
-                    c = s.charAt(i + 3);
+                if (s.length() > i) {
+                    c = s.charAt(i);
                     if (c == '-') {
-                        i += 4;
+                        i++;
                         sub = s.substring(i, i + 3);
                         eval = getDayOfWeekNumber(sub);
                         if (eval < 0) {
                             throw illegalArgument("invalid Day-of-Week value [{}] at pos [{}]", sub, i);
                         }
+                        i += 3;
                     } else if (c == '#') {
+                        i++;
                         try {
-                            i += 4;
                             nthdayOfWeek = Integer.parseInt(s.substring(i));
                             if (nthdayOfWeek < 1 || nthdayOfWeek > 5) {
                                 throw new Exception();
@@ -929,6 +953,7 @@ public class Cron implements ToXContentFragment {
                         } catch (Exception e) {
                             throw illegalArgument("a numeric value between 1 and 5 must follow the '#' option at pos [{}]", i);
                         }
+                        i = s.length();
                     } else if (c == 'L') {
                         lastdayOfWeek = true;
                         i++;
@@ -936,20 +961,17 @@ public class Cron implements ToXContentFragment {
                 }
 
             } else {
-                throw illegalArgument("illegal characters [{}] at pos [{}] '", sub, i);
+                throw illegalArgument("illegal characters [{}] at pos [{}] '", sub, i - 3);
             }
             if (eval != -1) {
                 incr = 1;
             }
             addToSet(sval, eval, incr, type);
-            return (i + 3);
+            return i;
         }
 
         if (c == '?') {
             i++;
-            if ((i + 1) < s.length() && (s.charAt(i) != ' ' && s.charAt(i + 1) != '\t')) {
-                throw illegalArgument("illegal character [{}] after '?' at pos [{}]", s.charAt(i), i);
-            }
             if (type != DAY_OF_WEEK && type != DAY_OF_MONTH) {
                 throw illegalArgument("'?' can only be specified for Day-of-Month or Day-of-Week. at pos [{}]", i);
             }
@@ -980,12 +1002,8 @@ public class Cron implements ToXContentFragment {
                     throw illegalArgument("Unexpected end of string. at pos [{}]", i);
                 }
 
-                incr = getNumericValue(s, i);
+                incr = explicitIncrement;
 
-                i++;
-                if (incr > 10) {
-                    i++;
-                }
                 if (incr > 59 && (type == SECOND || type == MINUTE)) {
                     throw illegalArgument("increment [{}] > 60 at pos [{}]", incr, i);
                 } else if (incr > 23 && (type == HOUR)) {
@@ -997,6 +1015,7 @@ public class Cron implements ToXContentFragment {
                 } else if (incr > 12 && (type == MONTH)) {
                     throw illegalArgument("increment [{}] > 12 at pos [{}]", incr, i);
                 }
+                i = s.length();
             } else {
                 incr = 1;
             }
@@ -1004,6 +1023,9 @@ public class Cron implements ToXContentFragment {
             addToSet(ALL_SPEC_INT, -1, incr, type);
             return i;
         } else if (c == 'L') {
+            if (type != DAY_OF_MONTH && type != DAY_OF_WEEK) {
+                throw illegalArgument("'L' can only be specified for Day-of-Month or Day-of-Week at pos [{}]", i);
+            }
             i++;
             if (type == DAY_OF_MONTH) {
                 lastdayOfMonth = true;
@@ -1081,10 +1103,9 @@ public class Cron implements ToXContentFragment {
             } else {
                 throw illegalArgument("'W' option is not valid here. at pos [{}]", i);
             }
-            if (val > 31) throw illegalArgument(
-                "the 'W' option does not make sense with values larger than 31 (max number of days in a month) at " + "pos [{}]",
-                i
-            );
+            if (val < 1 || val > 31) {
+                throw illegalArgument("Day-of-Month values before 'W' must be between 1 and 31 at pos [{}]", i);
+            }
             TreeSet<Integer> set = getSet(type);
             set.add(val);
             i++;
@@ -1094,6 +1115,9 @@ public class Cron implements ToXContentFragment {
         if (c == '#') {
             if (type != DAY_OF_WEEK) {
                 throw illegalArgument("'#' option is not valid here. at pos [{}]", i);
+            }
+            if (val < 1 || val > 7) {
+                throw illegalArgument("Day-of-Week values before '#' must be between 1 and 7 at pos [{}]", i);
             }
             i++;
             try {
@@ -1107,8 +1131,7 @@ public class Cron implements ToXContentFragment {
 
             TreeSet<Integer> set = getSet(type);
             set.add(val);
-            i++;
-            return i;
+            return s.length();
         }
 
         if (c == '-') {
@@ -1174,17 +1197,16 @@ public class Cron implements ToXContentFragment {
             }
         }
 
-        addToSet(val, end, 0, type);
-        i++;
-        return i;
+        throw illegalArgument("Unexpected character [{}] at pos [{}]", c, i);
     }
 
-    private static String expressionSetSummary(java.util.Set<Integer> set) {
+    private String expressionSetSummary(int type) {
+        TreeSet<Integer> set = getSet(type);
 
         if (set.contains(NO_SPEC)) {
             return "?";
         }
-        if (set.contains(ALL_SPEC)) {
+        if (wildcardFields[type]) {
             return "*";
         }
 
@@ -1262,7 +1284,7 @@ public class Cron implements ToXContentFragment {
 
         if (val == ALL_SPEC_INT && incr <= 0) {
             incr = 1;
-            set.add(ALL_SPEC); // put in a marker, but also fill values
+            wildcardFields[type] = true;
         }
 
         if (type == SECOND || type == MINUTE) {
@@ -1327,13 +1349,13 @@ public class Cron implements ToXContentFragment {
             stopAt += max;
         }
 
-        for (int i = startAt; i <= stopAt; i += incr) {
+        for (long i = startAt; i <= stopAt; i += incr) {
             if (max == -1) {
                 // ie: there's no max to overflow over
-                set.add(i);
+                set.add((int) i);
             } else {
                 // take the modulus to get the real value
-                int i2 = i % max;
+                int i2 = (int) (i % max);
 
                 // 1-indexed ranges should not include 0, and should include their max
                 if (i2 == 0 && (type == MONTH || type == DAY_OF_WEEK || type == DAY_OF_MONTH)) {
@@ -1371,7 +1393,7 @@ public class Cron implements ToXContentFragment {
         }
         ValueSet val = new ValueSet();
 
-        val.pos = (i < s.length()) ? i : i + 1;
+        val.pos = i;
         val.value = Integer.parseInt(s1.toString());
         return val;
     }
