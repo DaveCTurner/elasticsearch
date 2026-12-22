@@ -38,6 +38,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * THROWAWAY: builds a real {@code fs} repository with several snapshots and merges, picks some data blobs to be "corrupt", and
@@ -124,7 +125,12 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
         corrupt.add(unknownIndex);
         corrupt.replaceAll(p -> p.replace('\\', '/'));
 
-        // Optionally export a metadata-only copy (no data blobs) and the corrupt list, as sample input for CorruptBlobAnalyserRunnerIT.
+        // The incident listing always carries a storage prefix including the cluster ID, so every path given to the analyser does too.
+        final String clusterId = "6765ec22906f341ec74b6bad1ea25b1d";
+        final String prefix = "snapshots/" + clusterId + "/";
+        final List<String> listed = corrupt.stream().map(p -> prefix + p).toList();
+
+        // Optionally export a metadata-only copy (no data blobs) and the corrupt list, as sample input for CorruptBlobAnalyserRunnerTests.
         final String exportDir = System.getProperty("tests.corrupt.export_dir");
         if (exportDir != null) {
             final Path target = Path.of(exportDir);
@@ -137,25 +143,37 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
                     }
                 }
             }
-            Files.write(target.resolve("corrupt-blobs.txt"), corrupt);
+            Files.write(target.resolve("corrupt-blobs.txt"), listed);
         }
 
-        final Report report = new CorruptBlobAnalyser(repoPath).analyse(corrupt);
+        final Report report = new CorruptBlobAnalyser(repoPath).analyse(listed);
         logger.info("--> analysis report:\n{}", CorruptBlobAnalyser.format(report));
 
+        assertThat(report.clusterId(), equalTo(clusterId));
         assertThat(report.findings(), hasSize(corrupt.size()));
         for (Finding finding : report.findings()) {
-            if (finding.path().equals(orphan)) {
+            assertThat(finding.path(), startsWith(prefix));
+            final String unprefixed = finding.path().substring(prefix.length());
+            if (unprefixed.equals(orphan)) {
                 assertThat(finding.classification(), equalTo(Classification.UNREFERENCED));
-            } else if (finding.path().equals(unknownIndex)) {
+            } else if (unprefixed.equals(unknownIndex)) {
                 assertThat(finding.classification(), equalTo(Classification.INDEX_UNKNOWN));
             } else {
                 assertThat(finding.path(), finding.classification(), equalTo(Classification.REFERENCED));
-                final Set<String> expected = snapshotsUsingBlob.get(finding.path());
+                final Set<String> expected = snapshotsUsingBlob.get(unprefixed);
                 final Set<String> actual = new TreeSet<>(finding.snapshots().stream().map(SnapshotRef::name).toList());
                 assertThat(finding.path(), actual, equalTo(expected));
             }
         }
+
+        // The prefix is mandatory: a bare repository-relative path is rejected, not silently accepted.
+        expectThrows(IllegalArgumentException.class, () -> new CorruptBlobAnalyser(repoPath).analyse(corrupt));
+
+        // Mixed prefixes mean mixed repositories, which must be rejected rather than silently analysed against one repo.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new CorruptBlobAnalyser(repoPath).analyse(List.of("snapshots/aaa/" + corrupt.get(0), "snapshots/bbb/" + corrupt.get(0)))
+        );
 
         // Index roll-up must be consistent with the per-blob findings: affected + unaffected = all snapshots of the index.
         for (var summary : report.indexSummaries()) {

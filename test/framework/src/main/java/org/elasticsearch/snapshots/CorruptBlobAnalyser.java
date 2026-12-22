@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,8 +48,9 @@ import java.util.TreeSet;
  * <p>Needs only {@code index.latest}, the latest root {@code index-N} ({@link RepositoryData}) and, for each shard that has a
  * corrupt blob, that shard's current {@code index-<gen>} ({@link BlobStoreIndexShardSnapshots}). No data blobs are read.
  *
- * <p>The input is a directory laid out like the repository container, plus a list of repository-relative blob paths such as
- * {@code indices/<indexUUID>/<shardId>/__<blobId>} or {@code .../__<blobId>.part2}.
+ * <p>The input is a directory holding the repository metadata, plus a list of blob paths which must each carry a storage prefix
+ * including the cluster ID, such as {@code snapshots/<clusterId>/indices/<indexUUID>/<shardId>/__<blobId>} or
+ * {@code .../__<blobId>.part2}. The cluster ID is reported, and all paths in one analysis must share the same prefix.
  */
 public class CorruptBlobAnalyser {
 
@@ -88,9 +90,10 @@ public class CorruptBlobAnalyser {
         SnapshotRef newestUnaffected
     ) {}
 
-    public record Report(List<Finding> findings, List<IndexSummary> indexSummaries) {}
+    /** @param clusterId the cluster ID taken from the blob path prefix (the last segment of the prefix) */
+    public record Report(String clusterId, List<Finding> findings, List<IndexSummary> indexSummaries) {}
 
-    private record ParsedPath(String path, String indexUuid, int shard, String canonicalBlobName) {}
+    private record ParsedPath(String prefix, String indexUuid, int shard, String canonicalBlobName) {}
 
     private static final ProjectRepo PROJECT_REPO = new ProjectRepo(ProjectId.DEFAULT, "incident-copy");
 
@@ -111,6 +114,18 @@ public class CorruptBlobAnalyser {
         for (SnapshotId snapshotId : repositoryData.getSnapshotIds()) {
             snapshotsByName.put(snapshotId.getName(), snapshotId);
         }
+
+        final Set<String> prefixes = new TreeSet<>();
+        for (String path : corruptBlobPaths) {
+            prefixes.add(parsePath(path).prefix());
+        }
+        if (prefixes.size() > 1) {
+            throw new IllegalArgumentException(
+                "blob paths come from more than one cluster/repository prefix " + prefixes + ": analyse each separately"
+            );
+        }
+        final String clusterId = prefixes.isEmpty() ? null : clusterIdOf(prefixes.iterator().next());
+        // clusterId is only null for an empty list, which has nothing to report on
 
         final Map<String, BlobStoreIndexShardSnapshots> shardMetadataCache = new HashMap<>();
         final List<Finding> findings = new ArrayList<>();
@@ -221,7 +236,7 @@ public class CorruptBlobAnalyser {
                 )
             );
         }
-        return new Report(findings, summaries);
+        return new Report(clusterId, findings, summaries);
     }
 
     private static SnapshotRef snapshotRef(RepositoryData repositoryData, SnapshotId snapshotId) {
@@ -276,14 +291,44 @@ public class CorruptBlobAnalyser {
         return result;
     }
 
+    /**
+     * Parses {@code <prefix>/indices/<indexUUID>/<shardId>/__<blobId>[.partN]}, where the mandatory prefix is whatever the storage layout
+     * puts in front of the repository root, e.g. {@code snapshots/<clusterId>}; its last segment is taken to be the cluster ID.
+     */
     private static ParsedPath parsePath(String path) {
         final String[] parts = path.strip().split("/");
-        if (parts.length != 4
-            || parts[0].equals("indices") == false
-            || parts[3].startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
-            throw new IllegalArgumentException("not a shard data blob path: [" + path + "]");
+        final int n = parts.length;
+        if (n < 5
+            || parts[n - 4].equals("indices") == false
+            || parts[n - 1].startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
+            throw new IllegalArgumentException(
+                "not a shard data blob path of the form <prefix>/indices/<indexUUID>/<shardId>/__<blobId> (the prefix, e.g. "
+                    + "snapshots/<clusterId>, is mandatory): ["
+                    + path
+                    + "]"
+            );
         }
-        return new ParsedPath(path.strip(), parts[1], Integer.parseInt(parts[2]), FileInfo.canonicalName(parts[3]));
+        final int shard;
+        try {
+            shard = Integer.parseInt(parts[n - 2]);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("not a shard data blob path (bad shard id): [" + path + "]", e);
+        }
+        return new ParsedPath(
+            String.join("/", Arrays.copyOfRange(parts, 0, n - 4)),
+            parts[n - 3],
+            shard,
+            FileInfo.canonicalName(parts[n - 1])
+        );
+    }
+
+    /** @return the part of the path in front of {@code indices/}, e.g. {@code snapshots/<clusterId>} */
+    public static String prefixOf(String blobPath) {
+        return parsePath(blobPath).prefix();
+    }
+
+    private static String clusterIdOf(String prefix) {
+        return prefix.substring(prefix.lastIndexOf('/') + 1);
     }
 
     public static List<String> readList(Path listFile) throws IOException {
@@ -299,6 +344,9 @@ public class CorruptBlobAnalyser {
         final Map<Classification, Integer> counts = new TreeMap<>();
         for (Finding finding : report.findings()) {
             counts.merge(finding.classification(), 1, Integer::sum);
+        }
+        if (report.clusterId() != null) {
+            sb.append("== cluster: ").append(report.clusterId()).append('\n');
         }
         sb.append("== blobs by classification: ").append(counts).append('\n');
         for (Finding f : report.findings()) {
