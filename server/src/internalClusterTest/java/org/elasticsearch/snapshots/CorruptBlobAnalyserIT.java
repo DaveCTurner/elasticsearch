@@ -124,6 +124,22 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
         corrupt.add(unknownIndex);
         corrupt.replaceAll(p -> p.replace('\\', '/'));
 
+        // Optionally export a metadata-only copy (no data blobs) and the corrupt list, as sample input for CorruptBlobAnalyserRunnerIT.
+        final String exportDir = System.getProperty("tests.corrupt.export_dir");
+        if (exportDir != null) {
+            final Path target = Path.of(exportDir);
+            try (Stream<Path> files = Files.walk(repoPath)) {
+                for (Path p : files.filter(Files::isRegularFile).toList()) {
+                    if (p.getFileName().toString().startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
+                        final Path dest = target.resolve(repoPath.relativize(p).toString());
+                        Files.createDirectories(dest.getParent());
+                        Files.copy(p, dest);
+                    }
+                }
+            }
+            Files.write(target.resolve("corrupt-blobs.txt"), corrupt);
+        }
+
         final Report report = new CorruptBlobAnalyser(repoPath).analyse(corrupt);
         logger.info("--> analysis report:\n{}", CorruptBlobAnalyser.format(report));
 
