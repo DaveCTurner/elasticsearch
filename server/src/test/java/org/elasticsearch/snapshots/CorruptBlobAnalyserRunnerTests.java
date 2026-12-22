@@ -8,7 +8,7 @@
  */
 package org.elasticsearch.snapshots;
 
-import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.ESTestCase;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,16 +19,12 @@ import java.util.List;
  * {@code tests.corrupt.list} are set, e.g.
  *
  * <pre>
- * ./gradlew :server:internalClusterTest --tests org.elasticsearch.snapshots.CorruptBlobAnalyserRunnerIT \
+ * ./gradlew :server:test --tests org.elasticsearch.snapshots.CorruptBlobAnalyserRunnerTests \
  *   -Dtests.corrupt.repo=/path/to/metadata-copy -Dtests.corrupt.list=/path/to/corrupt-blobs.txt \
  *   [-Dtests.corrupt.report=/path/to/report.txt]
  * </pre>
- *
- * It extends {@link ESIntegTestCase} only to live in the {@code internalClusterTest} source set alongside the analyser; with
- * {@code numDataNodes = 0} no cluster is started.
  */
-@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 0)
-public class CorruptBlobAnalyserRunnerIT extends ESIntegTestCase {
+public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
 
     public void testRunAnalysis() throws Exception {
         final String repo = System.getProperty("tests.corrupt.repo");
