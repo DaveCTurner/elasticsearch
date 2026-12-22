@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.snapshots;
 
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.test.ESTestCase;
 
 import java.net.URI;
@@ -47,7 +48,7 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
         final String list = System.getProperty("tests.corrupt.list");
         assumeTrue("set tests.corrupt.repo and tests.corrupt.list to run the analysis", repo != null && list != null);
 
-        final List<String> corruptBlobs = CorruptBlobAnalyser.readList(Path.of(list));
+        final List<String> corruptBlobs = CorruptBlobAnalyser.readList(PathUtils.get(list));
 
         // Paths always carry a storage prefix such as snapshots/<clusterId>; each distinct prefix is a separate repository.
         final Map<String, List<String>> byPrefix = new TreeMap<>();
@@ -71,7 +72,7 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
         final StringBuilder formatted = new StringBuilder();
         for (Map.Entry<String, List<String>> entry : byPrefix.entrySet()) {
             // The metadata copy may either mirror the prefix (<repo>/snapshots/<clusterId>/index.latest) or be rooted at the repository.
-            final Path prefixed = Path.of(repo).resolve(entry.getKey());
+            final Path prefixed = PathUtils.get(repo).resolve(entry.getKey());
             final Path root;
             if (Files.isDirectory(prefixed)) {
                 root = prefixed;
@@ -81,7 +82,7 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
                     1,
                     byPrefix.size()
                 );
-                root = Path.of(repo);
+                root = PathUtils.get(repo);
             }
             formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator))).append('\n');
         }
@@ -89,7 +90,7 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
         logger.info("--> read [{}] corrupt blob paths from [{}]; analysis of [{}]:\n{}", corruptBlobs.size(), list, repo, formatted);
         final String reportPath = System.getProperty("tests.corrupt.report");
         if (reportPath != null) {
-            Files.writeString(Path.of(reportPath), formatted.toString());
+            Files.writeString(PathUtils.get(reportPath), formatted.toString());
         }
     }
 }
