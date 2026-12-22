@@ -19,6 +19,7 @@ import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
+import org.elasticsearch.snapshots.AdminConsoleClusterLocator.ClusterLocation;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
@@ -90,8 +91,18 @@ public class CorruptBlobAnalyser {
         SnapshotRef newestUnaffected
     ) {}
 
-    /** @param clusterId the cluster ID taken from the blob path prefix (the last segment of the prefix) */
-    public record Report(String clusterId, List<Finding> findings, List<IndexSummary> indexSummaries) {}
+    /**
+     * @param clusterId    the cluster ID taken from the blob path prefix (the last segment of the prefix)
+     * @param location     where the cluster lives in the admin console, or null if no lookup was requested or it failed
+     * @param locationNote why the lookup failed, or null if it succeeded or was not requested
+     */
+    public record Report(
+        String clusterId,
+        ClusterLocation location,
+        String locationNote,
+        List<Finding> findings,
+        List<IndexSummary> indexSummaries
+    ) {}
 
     private record ParsedPath(String prefix, String indexUuid, int shard, String canonicalBlobName) {}
 
@@ -104,6 +115,14 @@ public class CorruptBlobAnalyser {
     }
 
     public Report analyse(List<String> corruptBlobPaths) throws IOException {
+        return analyse(corruptBlobPaths, null);
+    }
+
+    /**
+     * @param locator if non-null, used to resolve the cluster ID to its admin console proxy URI. A failed lookup is reported in
+     *                {@link Report#locationNote()} and never fails the analysis, since the blob analysis does not depend on it.
+     */
+    public Report analyse(List<String> corruptBlobPaths, AdminConsoleClusterLocator locator) throws IOException {
         final RepositoryData repositoryData = readRepositoryData();
         final Map<String, IndexId> indicesById = new HashMap<>();
         for (IndexId indexId : repositoryData.getIndices().values()) {
@@ -236,7 +255,16 @@ public class CorruptBlobAnalyser {
                 )
             );
         }
-        return new Report(clusterId, findings, summaries);
+        ClusterLocation location = null;
+        String locationNote = null;
+        if (locator != null && clusterId != null) {
+            try {
+                location = locator.locate(clusterId);
+            } catch (IOException e) {
+                locationNote = e.getMessage();
+            }
+        }
+        return new Report(clusterId, location, locationNote, findings, summaries);
     }
 
     private static SnapshotRef snapshotRef(RepositoryData repositoryData, SnapshotId snapshotId) {
@@ -347,6 +375,18 @@ public class CorruptBlobAnalyser {
         }
         if (report.clusterId() != null) {
             sb.append("== cluster: ").append(report.clusterId()).append('\n');
+            if (report.location() != null) {
+                sb.append("== deployment: ")
+                    .append(report.location().deploymentId())
+                    .append(" ref_id=")
+                    .append(report.location().refId())
+                    .append('\n')
+                    .append("== proxy base URI: ")
+                    .append(report.location().proxyBaseUri())
+                    .append("  (append an Elasticsearch path, e.g. /_slm/policy; send X-Management-Request: true)\n");
+            } else if (report.locationNote() != null) {
+                sb.append("== deployment lookup failed: ").append(report.locationNote()).append('\n');
+            }
         }
         sb.append("== blobs by classification: ").append(counts).append('\n');
         for (Finding f : report.findings()) {

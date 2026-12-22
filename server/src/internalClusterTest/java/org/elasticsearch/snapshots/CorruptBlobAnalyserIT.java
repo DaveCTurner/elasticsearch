@@ -21,7 +21,9 @@ import org.elasticsearch.snapshots.CorruptBlobAnalyser.SnapshotRef;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -34,6 +36,7 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -165,6 +168,42 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
                 assertThat(finding.path(), actual, equalTo(expected));
             }
         }
+
+        // With a locator the report also says where the cluster lives. The JsonPoster seam is stubbed because a real admin console needs
+        // credentials and a network; AdminConsoleClusterLocatorTests covers the real HTTP client.
+        final Report located = new CorruptBlobAnalyser(repoPath).analyse(
+            listed,
+            new AdminConsoleClusterLocator(
+                URI.create("https://admin.example"),
+                "ApiKey unused",
+                (uri, auth, body) -> "{\"deployments\":[{\"id\":\"dep42\",\"resources\":{\"elasticsearch\":"
+                    + "[{\"ref_id\":\"main-elasticsearch\",\"info\":{\"cluster_id\":\""
+                    + clusterId
+                    + "\"}}]}}]}"
+            )
+        );
+        assertThat(located.location().deploymentId(), equalTo("dep42"));
+        assertThat(
+            located.location().proxyBaseUri().toString(),
+            equalTo("https://admin.example/api/v1/deployments/dep42/elasticsearch/main-elasticsearch/proxy")
+        );
+        assertThat(located.locationNote(), equalTo(null));
+        assertThat(
+            CorruptBlobAnalyser.format(located),
+            containsString("== proxy base URI: https://admin.example/api/v1/deployments/dep42")
+        );
+
+        // A failed lookup must not fail the analysis: the blob findings do not depend on it.
+        final Report lookupFailed = new CorruptBlobAnalyser(repoPath).analyse(
+            listed,
+            new AdminConsoleClusterLocator(URI.create("https://admin.example"), "ApiKey unused", (uri, auth, body) -> {
+                throw new IOException("admin console returned HTTP 503 for POST /api/v1/deployments/_search");
+            })
+        );
+        assertThat(lookupFailed.location(), equalTo(null));
+        assertThat(lookupFailed.locationNote(), containsString("HTTP 503"));
+        assertThat(lookupFailed.findings(), equalTo(report.findings()));
+        assertThat(CorruptBlobAnalyser.format(lookupFailed), containsString("== deployment lookup failed"));
 
         // The prefix is mandatory: a bare repository-relative path is rejected, not silently accepted.
         expectThrows(IllegalArgumentException.class, () -> new CorruptBlobAnalyser(repoPath).analyse(corrupt));

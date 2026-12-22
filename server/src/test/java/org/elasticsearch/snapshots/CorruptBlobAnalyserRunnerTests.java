@@ -10,6 +10,7 @@ package org.elasticsearch.snapshots;
 
 import org.elasticsearch.test.ESTestCase;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -24,8 +25,20 @@ import java.util.TreeMap;
  * <pre>
  * ./gradlew :server:test --tests org.elasticsearch.snapshots.CorruptBlobAnalyserRunnerTests \
  *   -Dtests.corrupt.repo=/path/to/metadata-copy -Dtests.corrupt.list=/path/to/corrupt-blobs.txt \
- *   [-Dtests.corrupt.report=/path/to/report.txt]
+ *   [-Dtests.corrupt.report=/path/to/report.txt] \
+ *   [-Dtests.corrupt.admin_url=https://adminconsole.example]
  * </pre>
+ *
+ * <p>If {@code tests.corrupt.admin_url} is set, each cluster ID found in the path prefixes is resolved against the admin console and
+ * the report includes the cluster's proxy base URI. The full {@code Authorization} header value is taken from the environment variable
+ * {@code CORRUPT_ADMIN_AUTHORIZATION}, never from a system property, so that it does not appear in the process list or Gradle's
+ * command line. For example:
+ *
+ * <pre>
+ * export CORRUPT_ADMIN_AUTHORIZATION="ApiKey $(security find-generic-password -s ADMIN_EC_API_KEY -w | jq -r .key)"
+ * </pre>
+ *
+ * <p>Gradle may report the test task as up to date if only file contents or the environment changed; add {@code --rerun} to force it.
  */
 public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
 
@@ -40,6 +53,19 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
         final Map<String, List<String>> byPrefix = new TreeMap<>();
         for (String blob : corruptBlobs) {
             byPrefix.computeIfAbsent(CorruptBlobAnalyser.prefixOf(blob), k -> new ArrayList<>()).add(blob);
+        }
+
+        final String adminUrl = System.getProperty("tests.corrupt.admin_url");
+        final AdminConsoleClusterLocator locator;
+        if (adminUrl == null) {
+            locator = null;
+        } else {
+            final String authorization = System.getenv("CORRUPT_ADMIN_AUTHORIZATION");
+            assertNotNull(
+                "tests.corrupt.admin_url is set, so the environment variable CORRUPT_ADMIN_AUTHORIZATION must hold the header",
+                authorization
+            );
+            locator = AdminConsoleClusterLocator.overHttp(URI.create(adminUrl), authorization);
         }
 
         final StringBuilder formatted = new StringBuilder();
@@ -57,7 +83,7 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
                 );
                 root = Path.of(repo);
             }
-            formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue()))).append('\n');
+            formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator))).append('\n');
         }
 
         logger.info("--> read [{}] corrupt blob paths from [{}]; analysis of [{}]:\n{}", corruptBlobs.size(), list, repo, formatted);
