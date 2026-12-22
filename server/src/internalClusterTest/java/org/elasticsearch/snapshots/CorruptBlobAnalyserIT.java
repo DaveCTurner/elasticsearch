@@ -1,0 +1,154 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+package org.elasticsearch.snapshots;
+
+import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
+import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
+import org.elasticsearch.repositories.ProjectRepo;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Classification;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Finding;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Report;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.SnapshotRef;
+import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Stream;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
+
+/**
+ * THROWAWAY: builds a real {@code fs} repository with several snapshots and merges, picks some data blobs to be "corrupt", and
+ * checks {@link CorruptBlobAnalyser}'s metadata-only answers against ground truth computed independently from every per-snapshot
+ * {@code snap-<uuid>.dat} blob (which the analyser never reads).
+ */
+@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
+public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
+
+    /** Unlike {@code indexRandomDocs}, adds new documents (random ids) so that successive snapshots see different segment files. */
+    private void addDocs(String index, int numDocs) {
+        final IndexRequestBuilder[] builders = new IndexRequestBuilder[numDocs];
+        for (int i = 0; i < numDocs; i++) {
+            builders[i] = prepareIndex(index).setId(randomAlphaOfLength(12)).setSource("field1", randomAlphaOfLength(20));
+        }
+        indexRandom(true, builders);
+        flushAndRefresh(index);
+    }
+
+    public void testAnalysisAgainstSyntheticRepository() throws Exception {
+        final String repoName = "test-repo";
+        final Path repoPath = randomRepoPath();
+        createRepository(repoName, "fs", repoPath);
+
+        final List<String> indices = List.of("idx-a", "idx-b", "idx-c");
+        for (String index : indices) {
+            createIndex(index, indexSettings(between(1, 2), 0).build());
+            addDocs(index, between(50, 100));
+        }
+        createFullSnapshot(repoName, "snap-1");
+
+        for (String index : indices) {
+            addDocs(index, between(50, 100));
+        }
+        createFullSnapshot(repoName, "snap-2");
+
+        // Merge idx-a away so that snap-1/snap-2 hold segment files that snap-3 does not reference.
+        addDocs("idx-a", between(50, 100));
+        assertNoFailures(indicesAdmin().prepareForceMerge("idx-a").setMaxNumSegments(1).get());
+        createFullSnapshot(repoName, "snap-3");
+
+        addDocs("idx-b", between(50, 100));
+        createFullSnapshot(repoName, "snap-4");
+
+        // Ground truth: for every snapshot x index x shard, read the per-snapshot blob and note which data blobs it uses.
+        final Map<String, Set<String>> snapshotsUsingBlob = new HashMap<>(); // "indices/<uuid>/<shard>/<blob>" -> snapshot names
+        final ProjectRepo projectRepo = new ProjectRepo(ProjectId.DEFAULT, "test-repo");
+        final List<String> allDataBlobs = new ArrayList<>();
+        try (Stream<Path> files = Files.walk(repoPath.resolve("indices"))) {
+            for (Path p : files.filter(Files::isRegularFile).toList()) {
+                final String name = p.getFileName().toString();
+                final String rel = repoPath.relativize(p).toString();
+                if (name.startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX)) {
+                    allDataBlobs.add(rel);
+                } else if (name.startsWith(BlobStoreRepository.SNAPSHOT_PREFIX)) {
+                    final Path shardDir = p.getParent();
+                    final BlobStoreIndexShardSnapshot snapshot;
+                    try (InputStream in = Files.newInputStream(p)) {
+                        snapshot = BlobStoreRepository.INDEX_SHARD_SNAPSHOT_FORMAT.deserialize(
+                            projectRepo,
+                            NamedXContentRegistry.EMPTY,
+                            in
+                        );
+                    }
+                    for (FileInfo fileInfo : snapshot.indexFiles()) {
+                        for (int part = 0; part < fileInfo.numberOfParts(); part++) {
+                            final String key = repoPath.relativize(shardDir.resolve(fileInfo.partName(part))).toString();
+                            snapshotsUsingBlob.computeIfAbsent(key, k -> new TreeSet<>()).add(snapshot.snapshot());
+                        }
+                    }
+                }
+            }
+        }
+        assertThat(allDataBlobs, not(empty()));
+
+        // Declare roughly half the data blobs corrupt, plus one orphan and one blob from an index the repo has never heard of.
+        Collections.shuffle(allDataBlobs, random());
+        final List<String> corrupt = new ArrayList<>(allDataBlobs.subList(0, Math.max(1, allDataBlobs.size() / 2)));
+        final String someShardDir = repoPath.relativize(repoPath.resolve(allDataBlobs.get(0)).getParent()).toString();
+        final String orphan = someShardDir + "/__orphanblob";
+        Files.writeString(repoPath.resolve(orphan), "left behind by a failed snapshot");
+        final String unknownIndex = "indices/not-a-real-index-uuid/0/__whatever";
+        corrupt.add(orphan);
+        corrupt.add(unknownIndex);
+        corrupt.replaceAll(p -> p.replace('\\', '/'));
+
+        final Report report = new CorruptBlobAnalyser(repoPath).analyse(corrupt);
+        logger.info("--> analysis report:\n{}", CorruptBlobAnalyser.format(report));
+
+        assertThat(report.findings(), hasSize(corrupt.size()));
+        for (Finding finding : report.findings()) {
+            if (finding.path().equals(orphan)) {
+                assertThat(finding.classification(), equalTo(Classification.UNREFERENCED));
+            } else if (finding.path().equals(unknownIndex)) {
+                assertThat(finding.classification(), equalTo(Classification.INDEX_UNKNOWN));
+            } else {
+                assertThat(finding.path(), finding.classification(), equalTo(Classification.REFERENCED));
+                final Set<String> expected = snapshotsUsingBlob.get(finding.path());
+                final Set<String> actual = new TreeSet<>(finding.snapshots().stream().map(SnapshotRef::name).toList());
+                assertThat(finding.path(), actual, equalTo(expected));
+            }
+        }
+
+        // Index roll-up must be consistent with the per-blob findings: affected + unaffected = all snapshots of the index.
+        for (var summary : report.indexSummaries()) {
+            assertThat(summary.affectedSnapshots(), not(empty()));
+            assertThat(summary.affectedShards(), not(empty()));
+            final Set<String> all = new TreeSet<>();
+            summary.affectedSnapshots().forEach(s -> all.add(s.name()));
+            summary.unaffectedSnapshots().forEach(s -> all.add(s.name()));
+            assertThat(all.size(), equalTo(summary.affectedSnapshots().size() + summary.unaffectedSnapshots().size()));
+        }
+    }
+}
