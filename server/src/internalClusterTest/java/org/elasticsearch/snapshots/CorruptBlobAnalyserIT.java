@@ -193,6 +193,38 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
             containsString("== proxy base URI: https://admin.example/api/v1/deployments/dep42")
         );
 
+        // Live cluster information is joined into the report. The getter is stubbed (a real admin console needs credentials);
+        // ClusterInfoCollectorTests covers the real HTTP client and the parsing of realistic responses.
+        final Report inspected = new CorruptBlobAnalyser(repoPath).analyse(
+            listed,
+            new AdminConsoleClusterLocator(
+                URI.create("https://admin.example"),
+                "ApiKey unused",
+                (uri, auth, body) -> "{\"deployments\":[{\"id\":\"dep42\",\"resources\":{\"elasticsearch\":"
+                    + "[{\"ref_id\":\"main-elasticsearch\",\"info\":{\"cluster_id\":\""
+                    + clusterId
+                    + "\"}}]}}]}"
+            ),
+            new ClusterInfoCollector((uri, headers) -> {
+                final String path = uri.getPath();
+                if (path.endsWith("/proxy/")) {
+                    return "{\"version\":{\"number\":\"9.9.9\"}}";
+                } else if (path.contains("/_resolve/index/")) {
+                    final String name = path.substring(path.lastIndexOf('/') + 1);
+                    return "{\"indices\":[{\"name\":\"" + name + "\"}]}";
+                }
+                return "{}";
+            }, 100)
+        );
+        final String inspectedText = CorruptBlobAnalyser.format(inspected);
+        assertThat(inspectedText, containsString("== elasticsearch version: 9.9.9"));
+        assertThat(inspected.clusterInfo().liveIndices().keySet(), equalTo(Set.of("idx-a", "idx-b", "idx-c")));
+        for (String line : inspectedText.split("\n")) {
+            if (line.startsWith("REFERENCED ")) {
+                assertThat(line, containsString("live: "));
+            }
+        }
+
         // A failed lookup must not fail the analysis: the blob findings do not depend on it.
         final Report lookupFailed = new CorruptBlobAnalyser(repoPath).analyse(
             listed,

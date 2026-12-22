@@ -20,6 +20,7 @@ import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
 import org.elasticsearch.snapshots.AdminConsoleClusterLocator.ClusterLocation;
+import org.elasticsearch.snapshots.ClusterInfoCollector.ClusterInfo;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
@@ -95,11 +96,13 @@ public class CorruptBlobAnalyser {
      * @param clusterId    the cluster ID taken from the blob path prefix (the last segment of the prefix)
      * @param location     where the cluster lives in the admin console, or null if no lookup was requested or it failed
      * @param locationNote why the lookup failed, or null if it succeeded or was not requested
+     * @param clusterInfo  live cluster information gathered through the admin console proxy, or null if not requested or no location
      */
     public record Report(
         String clusterId,
         ClusterLocation location,
         String locationNote,
+        ClusterInfo clusterInfo,
         List<Finding> findings,
         List<IndexSummary> indexSummaries
     ) {}
@@ -123,6 +126,15 @@ public class CorruptBlobAnalyser {
      *                {@link Report#locationNote()} and never fails the analysis, since the blob analysis does not depend on it.
      */
     public Report analyse(List<String> corruptBlobPaths, AdminConsoleClusterLocator locator) throws IOException {
+        return analyse(corruptBlobPaths, locator, null);
+    }
+
+    /**
+     * @param collector if non-null, and the cluster was located, used to gather read-only live cluster information about the affected
+     *                  indices and snapshots. Like the locator it never fails the analysis: problems are listed in the report.
+     */
+    public Report analyse(List<String> corruptBlobPaths, AdminConsoleClusterLocator locator, ClusterInfoCollector collector)
+        throws IOException {
         final RepositoryData repositoryData = readRepositoryData();
         final Map<String, IndexId> indicesById = new HashMap<>();
         for (IndexId indexId : repositoryData.getIndices().values()) {
@@ -264,7 +276,17 @@ public class CorruptBlobAnalyser {
                 locationNote = e.getMessage();
             }
         }
-        return new Report(clusterId, location, locationNote, findings, summaries);
+        ClusterInfo clusterInfo = null;
+        if (collector != null && location != null) {
+            final Set<String> indexNames = new TreeSet<>();
+            final Set<String> affectedSnapshotUuids = new TreeSet<>();
+            for (IndexSummary summary : summaries) {
+                indexNames.add(summary.indexName());
+                summary.affectedSnapshots().forEach(snapshot -> affectedSnapshotUuids.add(snapshot.uuid()));
+            }
+            clusterInfo = collector.collect(location, indexNames, affectedSnapshotUuids);
+        }
+        return new Report(clusterId, location, locationNote, clusterInfo, findings, summaries);
     }
 
     private static SnapshotRef snapshotRef(RepositoryData repositoryData, SnapshotId snapshotId) {
@@ -387,6 +409,9 @@ public class CorruptBlobAnalyser {
             } else if (report.locationNote() != null) {
                 sb.append("== deployment lookup failed: ").append(report.locationNote()).append('\n');
             }
+            if (report.clusterInfo() != null) {
+                ClusterInfoFormatter.formatCluster(sb, report.clusterInfo());
+            }
         }
         sb.append("== blobs by classification: ").append(counts).append('\n');
         for (Finding f : report.findings()) {
@@ -399,6 +424,10 @@ public class CorruptBlobAnalyser {
             }
             if (f.snapshots().isEmpty() == false) {
                 sb.append("  snapshots=").append(f.snapshots().stream().map(SnapshotRef::name).toList());
+            }
+            final String liveMatch = ClusterInfoFormatter.liveMatch(report.clusterInfo(), f.indexName(), f.shard(), f.physicalName());
+            if (liveMatch != null && f.classification() == Classification.REFERENCED) {
+                sb.append("  ").append(liveMatch);
             }
             sb.append('\n');
         }
@@ -414,6 +443,9 @@ public class CorruptBlobAnalyser {
                 .append(" newestUnaffectedSuccess=")
                 .append(s.newestUnaffected() == null ? "NONE (no good snapshot: needs live copy or salvage)" : s.newestUnaffected().name())
                 .append('\n');
+            if (report.clusterInfo() != null) {
+                ClusterInfoFormatter.formatIndexLine(sb, report.clusterInfo(), s.indexName());
+            }
         }
         return sb.toString();
     }

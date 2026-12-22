@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.snapshots;
 
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.test.ESTestCase;
 
@@ -39,6 +40,11 @@ import java.util.TreeMap;
  * export CORRUPT_ADMIN_AUTHORIZATION="ApiKey $(security find-generic-password -s ADMIN_EC_API_KEY -w | jq -r .key)"
  * </pre>
  *
+ * <p>With the admin URL set the report also includes live cluster information gathered by read-only GETs through the management proxy
+ * (versions, the {@code repository_azure} thread pool setting, repositories, SLM and ILM, searchable-snapshot mounts reading affected
+ * snapshots, and each affected index's live state and segments). Disable it with {@code -Dtests.corrupt.inspect=false}, and cap the
+ * number of indices inspected with {@code -Dtests.corrupt.max_indices=N} (default 100).
+ *
  * <p>Gradle may report the test task as up to date if only file contents or the environment changed; add {@code --rerun} to force it.
  */
 public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
@@ -58,8 +64,10 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
 
         final String adminUrl = System.getProperty("tests.corrupt.admin_url");
         final AdminConsoleClusterLocator locator;
+        final ClusterInfoCollector collector;
         if (adminUrl == null) {
             locator = null;
+            collector = null;
         } else {
             final String authorization = System.getenv("CORRUPT_ADMIN_AUTHORIZATION");
             assertNotNull(
@@ -67,6 +75,10 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
                 authorization
             );
             locator = AdminConsoleClusterLocator.overHttp(URI.create(adminUrl), authorization);
+            // Each affected index costs several proxied GETs, and the proxy is documented as management-only, so the count is capped.
+            collector = Booleans.parseBoolean(System.getProperty("tests.corrupt.inspect", "true"))
+                ? ClusterInfoCollector.overHttp(authorization, Integer.getInteger("tests.corrupt.max_indices", 100))
+                : null;
         }
 
         final StringBuilder formatted = new StringBuilder();
@@ -84,7 +96,8 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
                 );
                 root = PathUtils.get(repo);
             }
-            formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator))).append('\n');
+            formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator, collector)))
+                .append('\n');
         }
 
         logger.info("--> read [{}] corrupt blob paths from [{}]; analysis of [{}]:\n{}", corruptBlobs.size(), list, repo, formatted);
