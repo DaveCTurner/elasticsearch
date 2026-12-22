@@ -14,11 +14,8 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.net.URI;
 import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
+import java.util.Set;
 
 /**
  * THROWAWAY: command-line entry point for {@link CorruptBlobAnalyser}. Does nothing unless {@code tests.corrupt.repo} and
@@ -40,6 +37,16 @@ import java.util.TreeMap;
  * export CORRUPT_ADMIN_AUTHORIZATION="ApiKey $(security find-generic-password -s ADMIN_EC_API_KEY -w | jq -r .key)"
  * </pre>
  *
+ * <p>When the admin URL is set, {@code -Dtests.corrupt.responses_dir=/path} is required: every raw API response (and each failed call) is
+ * saved there as {@code <dir>/<clusterId>/NNN_<METHOD>_<path>.json}, with a {@code _manifest.tsv} listing every call, so the data can be
+ * revisited later and not only as the summary in the report. The files are real cluster data and are created owner-readable only. The
+ * {@code Authorization} header is never written.
+ *
+ * <p>The list may span many repositories: each distinct path prefix (for example {@code snapshots/<clusterId>}) is analysed separately,
+ * with its metadata taken from {@code <tests.corrupt.repo>/<prefix>/} so that the layout mirrors the corrupt blob paths. A problem with
+ * one repository is reported against it and does not stop the others, and the report starts with an overview across all of them. Use
+ * {@code -Dtests.corrupt.only=<clusterId>[,<clusterId>...]} to rerun just some. The test fails at the end if any repository failed.
+ *
  * <p>With the admin URL set the report also includes live cluster information gathered by read-only GETs through the management proxy
  * (versions, the {@code repository_azure} thread pool setting, repositories, SLM and ILM, searchable-snapshot mounts reading affected
  * snapshots, and each affected index's live state and segments). Disable it with {@code -Dtests.corrupt.inspect=false}, and cap the
@@ -56,54 +63,55 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
 
         final List<String> corruptBlobs = CorruptBlobAnalyser.readList(PathUtils.get(list));
 
-        // Paths always carry a storage prefix such as snapshots/<clusterId>; each distinct prefix is a separate repository.
-        final Map<String, List<String>> byPrefix = new TreeMap<>();
-        for (String blob : corruptBlobs) {
-            byPrefix.computeIfAbsent(CorruptBlobAnalyser.prefixOf(blob), k -> new ArrayList<>()).add(blob);
-        }
-
         final String adminUrl = System.getProperty("tests.corrupt.admin_url");
         final AdminConsoleClusterLocator locator;
         final ClusterInfoCollector collector;
+        final DirectoryResponseArchive archive;
         if (adminUrl == null) {
             locator = null;
             collector = null;
+            archive = null;
         } else {
+            final String responsesDir = System.getProperty("tests.corrupt.responses_dir");
+            assertNotNull(
+                "tests.corrupt.admin_url is set, so tests.corrupt.responses_dir must say where to keep the raw API responses",
+                responsesDir
+            );
+            archive = new DirectoryResponseArchive(PathUtils.get(responsesDir));
             final String authorization = System.getenv("CORRUPT_ADMIN_AUTHORIZATION");
             assertNotNull(
                 "tests.corrupt.admin_url is set, so the environment variable CORRUPT_ADMIN_AUTHORIZATION must hold the header",
                 authorization
             );
-            locator = AdminConsoleClusterLocator.overHttp(URI.create(adminUrl), authorization);
+            locator = AdminConsoleClusterLocator.overHttp(URI.create(adminUrl), authorization, archive);
             // Each affected index costs several proxied GETs, and the proxy is documented as management-only, so the count is capped.
             collector = Booleans.parseBoolean(System.getProperty("tests.corrupt.inspect", "true"))
-                ? ClusterInfoCollector.overHttp(authorization, Integer.getInteger("tests.corrupt.max_indices", 100))
+                ? ClusterInfoCollector.overHttp(authorization, Integer.getInteger("tests.corrupt.max_indices", 100), archive)
                 : null;
         }
 
-        final StringBuilder formatted = new StringBuilder();
-        for (Map.Entry<String, List<String>> entry : byPrefix.entrySet()) {
-            // The metadata copy may either mirror the prefix (<repo>/snapshots/<clusterId>/index.latest) or be rooted at the repository.
-            final Path prefixed = PathUtils.get(repo).resolve(entry.getKey());
-            final Path root;
-            if (Files.isDirectory(prefixed)) {
-                root = prefixed;
-            } else {
-                assertEquals(
-                    "metadata copy [" + repo + "] has no directory for prefix [" + entry.getKey() + "], so it must be a single repository",
-                    1,
-                    byPrefix.size()
-                );
-                root = PathUtils.get(repo);
-            }
-            formatted.append(CorruptBlobAnalyser.format(new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator, collector)))
-                .append('\n');
-        }
+        final String onlyProperty = System.getProperty("tests.corrupt.only", "");
+        final Set<String> only = onlyProperty.isBlank() ? Set.of() : Set.of(onlyProperty.split(","));
+
+        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseAll(
+            PathUtils.get(repo),
+            corruptBlobs,
+            only,
+            locator,
+            collector
+        );
+        final String formatted = (archive == null
+            ? ""
+            : "== raw API responses saved under " + archive.root() + "/<clusterId>/ (see _manifest.tsv in each)\n")
+            + CorruptBlobMultiAnalyser.format(results);
 
         logger.info("--> read [{}] corrupt blob paths from [{}]; analysis of [{}]:\n{}", corruptBlobs.size(), list, repo, formatted);
         final String reportPath = System.getProperty("tests.corrupt.report");
         if (reportPath != null) {
-            Files.writeString(PathUtils.get(reportPath), formatted.toString());
+            Files.writeString(PathUtils.get(reportPath), formatted);
         }
+        // The full report has been written; fail afterwards so that a partly failed run is not mistaken for a clean one.
+        final long failed = results.stream().filter(r -> r.report() == null).count();
+        assertEquals("[" + failed + "] repositories could not be analysed, see the report", 0, failed);
     }
 }

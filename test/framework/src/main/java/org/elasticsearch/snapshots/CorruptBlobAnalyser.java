@@ -284,7 +284,7 @@ public class CorruptBlobAnalyser {
                 indexNames.add(summary.indexName());
                 summary.affectedSnapshots().forEach(snapshot -> affectedSnapshotUuids.add(snapshot.uuid()));
             }
-            clusterInfo = collector.collect(location, indexNames, affectedSnapshotUuids);
+            clusterInfo = collector.collect(clusterId, location, indexNames, affectedSnapshotUuids);
         }
         return new Report(clusterId, location, locationNote, clusterInfo, findings, summaries);
     }

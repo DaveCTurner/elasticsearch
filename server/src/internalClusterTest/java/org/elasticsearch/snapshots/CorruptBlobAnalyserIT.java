@@ -237,6 +237,63 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
         assertThat(lookupFailed.findings(), equalTo(report.findings()));
         assertThat(CorruptBlobAnalyser.format(lookupFailed), containsString("== deployment lookup failed"));
 
+        // Many repositories: each one's metadata sits under <root>/snapshots/<clusterId>/, mirroring the corrupt blob paths. A repository
+        // whose metadata is missing, and a malformed line, are reported against themselves without stopping the others.
+        final Path mirror = createTempDir();
+        final String clusterA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        final String clusterB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        final String clusterMissing = "cccccccccccccccccccccccccccccccc";
+        try (Stream<Path> files = Files.walk(repoPath)) {
+            for (Path p : files.filter(Files::isRegularFile).toList()) {
+                if (p.getFileName().toString().startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
+                    for (String cluster : List.of(clusterA, clusterB)) {
+                        final Path dest = mirror.resolve("snapshots").resolve(cluster).resolve(repoPath.relativize(p).toString());
+                        Files.createDirectories(dest.getParent());
+                        Files.copy(p, dest);
+                    }
+                }
+            }
+        }
+        final List<String> manyRepos = new ArrayList<>();
+        for (String cluster : List.of(clusterA, clusterB, clusterMissing)) {
+            corrupt.forEach(p -> manyRepos.add("snapshots/" + cluster + "/" + p));
+        }
+        manyRepos.add("not/a/blob/path");
+
+        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseAll(
+            mirror,
+            manyRepos,
+            Set.of(),
+            null,
+            null
+        );
+        assertThat(results, hasSize(4));
+        for (var result : results) {
+            if (result.prefix().endsWith(clusterA) || result.prefix().endsWith(clusterB)) {
+                assertThat(result.failure(), equalTo(null));
+                assertThat(result.report().findings(), hasSize(corrupt.size()));
+                assertThat(result.report().clusterId(), equalTo(result.prefix().substring("snapshots/".length())));
+            } else if (result.prefix().endsWith(clusterMissing)) {
+                assertThat(result.report(), equalTo(null));
+                assertThat(result.failure(), containsString("no metadata directory"));
+            } else {
+                assertThat(result.prefix(), equalTo("<unparseable line>"));
+                assertThat(result.failure(), containsString("not a shard data blob path"));
+            }
+        }
+        final String overview = CorruptBlobMultiAnalyser.format(results);
+        assertThat(overview, containsString("== OVERVIEW: 4 repositories, 2 analysed, 2 failed"));
+        assertThat(overview, containsString("== FAILED repositories (not analysed)"));
+        assertThat(overview, containsString(clusterA));
+        assertThat(overview, containsString(clusterB));
+
+        // Rerunning just one repository.
+        final var onlyB = CorruptBlobMultiAnalyser.analyseAll(mirror, manyRepos, Set.of(clusterB), null, null);
+        assertThat(
+            onlyB.stream().filter(r -> r.report() != null).map(r -> r.report().clusterId()).toList(),
+            equalTo(List.of("snapshots/" + clusterB).stream().map(x -> clusterB).toList())
+        );
+
         // The prefix is mandatory: a bare repository-relative path is rejected, not silently accepted.
         expectThrows(IllegalArgumentException.class, () -> new CorruptBlobAnalyser(repoPath).analyse(corrupt));
 

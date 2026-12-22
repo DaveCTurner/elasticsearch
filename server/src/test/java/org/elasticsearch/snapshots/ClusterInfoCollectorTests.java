@@ -10,6 +10,7 @@ package org.elasticsearch.snapshots;
 
 import com.sun.net.httpserver.HttpServer;
 
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.mocksocket.MockHttpServer;
 import org.elasticsearch.snapshots.AdminConsoleClusterLocator.ClusterLocation;
@@ -23,6 +24,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -182,7 +186,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
     }
 
     private ClusterInfo collect(int maxIndices, String... indices) {
-        return ClusterInfoCollector.overHttp(AUTH, maxIndices).collect(location(), List.of(indices), Set.of(MOUNT_SNAPSHOT_UUID));
+        return ClusterInfoCollector.overHttp(AUTH, maxIndices)
+            .collect("cluster-1", location(), List.of(indices), Set.of(MOUNT_SNAPSHOT_UUID));
     }
 
     public void testCollectsClusterAndIndexInformation() {
@@ -334,5 +339,58 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         assertThat(text, containsString("ilm=logs/cold/searchable_snapshot/wait-for-index-color age=8d deleteAfter=30d"));
         assertThat(text, containsString("FAILED_STEP=mount-snapshot"));
         assertThat(text, containsString("unassigned: shard 1 p: ALLOCATION_FAILED"));
+    }
+
+    public void testRawResponsesAreArchivedWithAManifest() throws Exception {
+        serveLiveIndex("idx-live", null, true);
+        serveLiveIndex("restored-idx-a", null, false);
+        routes.remove("/_slm/policy");
+        final Path dir = createTempDir();
+
+        ClusterInfoCollector.overHttp(AUTH, 100, new DirectoryResponseArchive(dir))
+            .collect("cluster-1", location(), List.of("idx-live"), Set.of(MOUNT_SNAPSHOT_UUID));
+
+        final Path clusterDir = dir.resolve("cluster-1");
+        final List<String> manifest = Files.readAllLines(clusterDir.resolve("_manifest.tsv"));
+        // Every request the collector made has exactly one manifest line.
+        assertThat(manifest, hasSize(requests.size()));
+
+        int failed = 0;
+        for (String line : manifest) {
+            final String[] columns = line.split("\t", -1);
+            assertThat(line, columns.length, equalTo(6));
+            assertThat(columns[2], equalTo("GET"));
+            if (columns[4].equals("OK")) {
+                // The file holds the body exactly as the server sent it.
+                final String route = columns[3].contains("?") ? columns[3].substring(0, columns[3].indexOf('?')) : columns[3];
+                assertThat(line, Files.readString(clusterDir.resolve(columns[5])), equalTo(routes.get(route)));
+            } else {
+                failed++;
+                assertThat(columns[4], containsString("HTTP 404"));
+                assertThat("a failed call has no response file", columns[5], equalTo(""));
+            }
+        }
+        assertThat(failed, equalTo(1));
+
+        // Credentials never reach the disk.
+        try (var files = Files.walk(dir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                final String content = Files.readString(file);
+                assertThat(file.toString(), content, not(containsString("s3cr3t")));
+                assertThat(file.toString(), content.toLowerCase(java.util.Locale.ROOT), not(containsString("authorization")));
+            }
+        }
+    }
+
+    public void testArchivedFilesAreOwnerOnly() throws Exception {
+        assumeTrue("needs POSIX permissions", PathUtils.getDefaultFileSystem().supportedFileAttributeViews().contains("posix"));
+        final Path dir = createTempDir();
+        new DirectoryResponseArchive(dir).forCluster("c").record("GET", "/x", null, "{}", null);
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(dir.resolve("c"))), equalTo("rwx------"));
+        // Only the archive's own files: the test file system also injects "extra*" files into directories to catch sloppy listing.
+        for (String name : List.of("001_GET__x.json", "_manifest.tsv")) {
+            final Path file = dir.resolve("c").resolve(name);
+            assertThat(file.toString(), PosixFilePermissions.toString(Files.getPosixFilePermissions(file)), equalTo("rw-------"));
+        }
     }
 }

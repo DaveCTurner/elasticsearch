@@ -128,14 +128,25 @@ public class ClusterInfoCollector {
 
     private final JsonGetter getter;
     private final int maxIndices;
+    private final ResponseArchive archive;
 
     public ClusterInfoCollector(JsonGetter getter, int maxIndices) {
+        this(getter, maxIndices, ResponseArchive.NONE);
+    }
+
+    /** @param archive where every raw response (and failure) is kept, per cluster; it is never given the credentials */
+    public ClusterInfoCollector(JsonGetter getter, int maxIndices, ResponseArchive archive) {
         this.getter = getter;
         this.maxIndices = maxIndices;
+        this.archive = archive;
     }
 
     /** A collector that really talks HTTP; every request carries the management header the proxy route requires. */
     public static ClusterInfoCollector overHttp(String authorization, int maxIndices) {
+        return overHttp(authorization, maxIndices, ResponseArchive.NONE);
+    }
+
+    public static ClusterInfoCollector overHttp(String authorization, int maxIndices, ResponseArchive archive) {
         final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
         return new ClusterInfoCollector((uri, headers) -> {
             final HttpRequest.Builder request = HttpRequest.newBuilder(uri)
@@ -150,15 +161,21 @@ public class ClusterInfoCollector {
                 throw new IOException("HTTP " + response.statusCode());
             }
             return response.body();
-        }, maxIndices);
+        }, maxIndices, archive);
     }
 
     /**
+     * @param clusterId              identifies the cluster in the response archive
      * @param indexNames             the affected indices, as named in the snapshots
      * @param affectedSnapshotUuids  snapshots affected by corruption; mounts of these are reported as at risk
      */
-    public ClusterInfo collect(ClusterLocation location, Collection<String> indexNames, Set<String> affectedSnapshotUuids) {
-        final Run run = new Run(location.proxyBaseUri());
+    public ClusterInfo collect(
+        String clusterId,
+        ClusterLocation location,
+        Collection<String> indexNames,
+        Set<String> affectedSnapshotUuids
+    ) {
+        final Run run = new Run(location.proxyBaseUri(), archive.forCluster(clusterId));
 
         final Map<String, Object> root = run.get("version", "/");
         final String esVersion = str(path(root, "version", "number"));
@@ -318,10 +335,12 @@ public class ClusterInfoCollector {
     /** One collection pass: shares the error list and wraps each call so that a failure is recorded, not thrown. */
     private final class Run {
         final URI base;
+        final ResponseArchive clusterArchive;
         final List<String> errors = new ArrayList<>();
 
-        Run(URI proxyBaseUri) {
+        Run(URI proxyBaseUri, ResponseArchive clusterArchive) {
             this.base = proxyBaseUri;
+            this.clusterArchive = clusterArchive;
         }
 
         Map<String, Object> get(String label, String pathAndQuery) {
@@ -331,17 +350,25 @@ public class ClusterInfoCollector {
 
         /** @return a one-element list holding the parsed top-level JSON value (object or array), or empty on failure */
         List<Object> getAny(String label, String pathAndQuery) {
+            String body = null;
             try {
-                final String body = getter.get(URI.create(base + pathAndQuery), Map.of());
+                body = getter.get(URI.create(base + pathAndQuery), Map.of());
+                final List<Object> parsed;
                 if (body.stripLeading().startsWith("[")) {
-                    return List.of(XContentHelper.convertToMap(XContentType.JSON.xContent(), "{\"v\":" + body + "}", false).get("v"));
+                    parsed = List.of(XContentHelper.convertToMap(XContentType.JSON.xContent(), "{\"v\":" + body + "}", false).get("v"));
+                } else {
+                    parsed = List.of(XContentHelper.convertToMap(XContentType.JSON.xContent(), body, false));
                 }
-                return List.of(XContentHelper.convertToMap(XContentType.JSON.xContent(), body, false));
+                clusterArchive.record("GET", pathAndQuery, null, body, null);
+                return parsed;
             } catch (IOException | RuntimeException e) {
+                // A response that arrived but did not parse is still worth keeping.
+                clusterArchive.record("GET", pathAndQuery, null, body, e.getMessage());
                 errors.add(label + ": " + e.getMessage());
                 return List.of();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                clusterArchive.record("GET", pathAndQuery, null, null, "interrupted");
                 errors.add(label + ": interrupted");
                 return List.of();
             }

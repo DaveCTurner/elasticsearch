@@ -48,13 +48,20 @@ public class AdminConsoleClusterLocator {
         String post(URI uri, String authorization, String body) throws IOException, InterruptedException;
     }
 
+    private static final String SEARCH_PATH = "/api/v1/deployments/_search";
     private static final Pattern SAFE_PATH_SEGMENT = Pattern.compile("[A-Za-z0-9_-]+");
 
     private final URI adminBaseUri;
     private final String authorization;
     private final JsonPoster poster;
+    private final ResponseArchive archive;
 
     public AdminConsoleClusterLocator(URI adminBaseUri, String authorization, JsonPoster poster) {
+        this(adminBaseUri, authorization, poster, ResponseArchive.NONE);
+    }
+
+    public AdminConsoleClusterLocator(URI adminBaseUri, String authorization, JsonPoster poster, ResponseArchive archive) {
+        this.archive = archive;
         final String base = adminBaseUri.toString();
         this.adminBaseUri = URI.create(base.endsWith("/") ? base.substring(0, base.length() - 1) : base);
         this.authorization = authorization;
@@ -63,6 +70,11 @@ public class AdminConsoleClusterLocator {
 
     /** A locator that really talks HTTP. */
     public static AdminConsoleClusterLocator overHttp(URI adminBaseUri, String authorization) {
+        return overHttp(adminBaseUri, authorization, ResponseArchive.NONE);
+    }
+
+    /** @param archive where the raw search request and response are kept; it is never given the credentials */
+    public static AdminConsoleClusterLocator overHttp(URI adminBaseUri, String authorization, ResponseArchive archive) {
         final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
         return new AdminConsoleClusterLocator(adminBaseUri, authorization, (uri, auth, body) -> {
             final HttpRequest request = HttpRequest.newBuilder(uri)
@@ -77,21 +89,28 @@ public class AdminConsoleClusterLocator {
                 throw new IOException("admin console returned HTTP " + response.statusCode() + " for POST " + uri.getPath());
             }
             return response.body();
-        });
+        }, archive);
     }
 
     /**
      * @throws IOException if the call fails, or the cluster cannot be resolved to exactly one deployment
      */
     public ClusterLocation locate(String clusterId) throws IOException {
-        final URI searchUri = URI.create(adminBaseUri + "/api/v1/deployments/_search");
+        final URI searchUri = URI.create(adminBaseUri + SEARCH_PATH);
+        final String requestBody = searchBody(clusterId);
+        final ResponseArchive clusterArchive = archive.forCluster(clusterId);
         final String response;
         try {
-            response = poster.post(searchUri, authorization, searchBody(clusterId));
+            response = poster.post(searchUri, authorization, requestBody);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            clusterArchive.record("POST", SEARCH_PATH, requestBody, null, "interrupted");
             throw new IOException("interrupted while looking up cluster [" + clusterId + "]", e);
+        } catch (IOException e) {
+            clusterArchive.record("POST", SEARCH_PATH, requestBody, null, e.getMessage());
+            throw e;
         }
+        clusterArchive.record("POST", SEARCH_PATH, requestBody, response, null);
         return parse(clusterId, response);
     }
 

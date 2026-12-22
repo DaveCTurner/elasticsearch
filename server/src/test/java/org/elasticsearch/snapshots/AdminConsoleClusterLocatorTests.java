@@ -24,11 +24,15 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -149,5 +153,53 @@ public class AdminConsoleClusterLocatorTests extends ESTestCase {
         final IOException e = expectThrows(IOException.class, () -> locator().locate("abc"));
         assertThat(e.getMessage(), containsString("HTTP 401"));
         assertThat(e.getMessage(), not(containsString("s3cr3t")));
+    }
+
+    public void testSearchRequestAndResponseAreArchived() throws Exception {
+        final String clusterId = "abcdef0123456789abcdef0123456789";
+        responseBody.set(deployments(deployment("dep1", esResource("main-elasticsearch", clusterId))));
+        final Path dir = createTempDir();
+
+        AdminConsoleClusterLocator.overHttp(
+            URI.create("http://" + httpServer.getAddress().getHostString() + ":" + httpServer.getAddress().getPort()),
+            AUTH,
+            new DirectoryResponseArchive(dir)
+        ).locate(clusterId);
+
+        final Path clusterDir = dir.resolve(clusterId);
+        final List<String> manifest = Files.readAllLines(clusterDir.resolve("_manifest.tsv"));
+        assertThat(manifest, hasSize(1));
+        final String[] columns = manifest.get(0).split("\t", -1);
+        assertThat(columns[2], equalTo("POST"));
+        assertThat(columns[3], equalTo("/api/v1/deployments/_search"));
+        assertThat(columns[4], equalTo("OK"));
+        assertThat(Files.readString(clusterDir.resolve(columns[5])), equalTo(responseBody.get()));
+        // The request is kept too, so that the lookup can be reproduced.
+        final String requestFile = columns[5].replace(".json", "_request.json");
+        assertThat(Files.readString(clusterDir.resolve(requestFile)), containsString(clusterId));
+        try (var files = Files.walk(dir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                assertThat(file.toString(), Files.readString(file), not(containsString("s3cr3t")));
+            }
+        }
+    }
+
+    public void testFailedSearchIsArchivedWithoutAResponseFile() throws Exception {
+        responseStatus.set(500);
+        responseBody.set("{\"error\":\"boom\"}");
+        final Path dir = createTempDir();
+
+        expectThrows(
+            IOException.class,
+            () -> AdminConsoleClusterLocator.overHttp(
+                URI.create("http://" + httpServer.getAddress().getHostString() + ":" + httpServer.getAddress().getPort()),
+                AUTH,
+                new DirectoryResponseArchive(dir)
+            ).locate("abc")
+        );
+
+        final String[] columns = Files.readAllLines(dir.resolve("abc").resolve("_manifest.tsv")).get(0).split("\t", -1);
+        assertThat(columns[4], containsString("HTTP 500"));
+        assertThat(columns[5], equalTo(""));
     }
 }
