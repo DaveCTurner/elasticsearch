@@ -96,7 +96,20 @@ public class ClusterInfoCollector {
         Map<Integer, List<ShardCopySegments>> segmentsByShard
     ) {}
 
-    public record DataStreamInfo(String name, String ilmPolicy, String lifecycle, String managedBy) {}
+    /**
+     * @param writeIndex the backing index that currently receives writes (the last of the stream's backing indices), or null if the
+     *                   response did not list any
+     * @param backingIndexCount how many backing indices the stream has
+     */
+    public record DataStreamInfo(
+        String name,
+        String ilmPolicy,
+        String lifecycle,
+        String managedBy,
+        String writeIndex,
+        int backingIndexCount,
+        Boolean rolloverOnWrite
+    ) {}
 
     /** A searchable-snapshot index that reads one of the affected snapshots, and so has live exposure to the corruption. */
     public record MountInfo(
@@ -287,9 +300,8 @@ public class ClusterInfoCollector {
             if (live.dataStream() != null && dataStreams.containsKey(live.dataStream()) == false) {
                 final Map<String, Object> ds = run.get(
                     "data stream " + live.dataStream(),
-                    "/_data_stream/"
-                        + enc(live.dataStream())
-                        + "?filter_path=data_streams.name,data_streams.ilm_policy,data_streams.lifecycle,data_streams.next_generation_managed_by"
+                    // Unfiltered: the whole description is archived, since which index is the write index is a key input to remediation.
+                    "/_data_stream/" + enc(live.dataStream())
                 );
                 final Map<String, Object> first = asMap(asList(ds.get("data_streams")).stream().findFirst().orElse(null));
                 dataStreams.put(
@@ -298,7 +310,10 @@ public class ClusterInfoCollector {
                         live.dataStream(),
                         str(first.get("ilm_policy")),
                         first.get("lifecycle") == null ? null : first.get("lifecycle").toString(),
-                        str(first.get("next_generation_managed_by"))
+                        str(first.get("next_generation_managed_by")),
+                        writeIndexOf(first),
+                        asList(first.get("indices")).size(),
+                        first.get("rollover_on_write") instanceof Boolean b ? b : null
                     )
                 );
             }
@@ -511,6 +526,12 @@ public class ClusterInfoCollector {
 
     private static Map<String, Object> first(Map<String, Object> byName) {
         return byName.isEmpty() ? Map.of() : asMap(byName.values().iterator().next());
+    }
+
+    /** The write index is the last backing index in the data stream's {@code indices} list. */
+    private static String writeIndexOf(Map<String, Object> dataStream) {
+        final List<Object> indices = asList(dataStream.get("indices"));
+        return indices.isEmpty() ? null : str(asMap(indices.get(indices.size() - 1)).get("index_name"));
     }
 
     static Map<String, Object> asMap(Object o) {

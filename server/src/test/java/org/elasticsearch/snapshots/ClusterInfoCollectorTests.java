@@ -16,6 +16,11 @@ import org.elasticsearch.mocksocket.MockHttpServer;
 import org.elasticsearch.snapshots.AdminConsoleClusterLocator.ClusterLocation;
 import org.elasticsearch.snapshots.ClusterInfoCollector.ClusterInfo;
 import org.elasticsearch.snapshots.ClusterInfoCollector.LiveIndex;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Classification;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Finding;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.IndexSummary;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.Report;
+import org.elasticsearch.snapshots.CorruptBlobAnalyser.SnapshotRef;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -32,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -190,6 +196,149 @@ public class ClusterInfoCollectorTests extends ESTestCase {
             .collect("cluster-1", location(), List.of(indices), Set.of(MOUNT_SNAPSHOT_UUID));
     }
 
+    private static Finding referenced(String index, int shard, String physicalName) {
+        return new Finding("p/" + physicalName, Classification.REFERENCED, index, "uuid", shard, physicalName, 10L, "1", List.of());
+    }
+
+    private static IndexSummary summary(String index, Set<Integer> shards, SnapshotRef newestUnaffected) {
+        return new IndexSummary(index, "uuid", shards, List.of(), List.of(), newestUnaffected);
+    }
+
+    /**
+     * Uses the stubbed cluster, whose primaries hold: shard 0 segments {_0, _1}, shard 1 segment {_2} only. The stubbed data stream's
+     * write index is .ds-logs-000002, so .ds-logs-000001 has rolled over.
+     */
+    public void testForceMergeAdvice() {
+        serveLiveIndex("idx-live", null, true);
+        serveLiveIndex(".ds-logs-000001", "logs", true);
+        serveLiveIndex(".ds-logs-000002", "logs", true);
+        routes.put(
+            "/_data_stream/logs",
+            "{\"data_streams\":[{\"name\":\"logs\",\"indices\":[{\"index_name\":\".ds-logs-000001\"},{\"index_name\":\".ds-logs-000002\"}]}]}"
+        );
+        // Two settled indices (every copy STARTED): in one no copy has _9, in the other only the replica still has _0.
+        for (String settled : List.of("idx-settled", "idx-replica-only")) {
+            serveLiveIndex(settled, null, true);
+            routes.put(
+                "/_cat/shards/" + settled,
+                "[{\"index\":\""
+                    + settled
+                    + "\",\"shard\":\"0\",\"prirep\":\"p\",\"state\":\"STARTED\"},"
+                    + "{\"index\":\""
+                    + settled
+                    + "\",\"shard\":\"0\",\"prirep\":\"r\",\"state\":\"STARTED\"}]"
+            );
+        }
+        routes.put(
+            "/idx-replica-only/_segments",
+            "{\"indices\":{\"idx-replica-only\":{\"shards\":{\"0\":["
+                + "{\"routing\":{\"primary\":true,\"state\":\"STARTED\"},\"segments\":{\"_5\":{\"num_docs\":1},\"_6\":{\"num_docs\":2}}},"
+                + "{\"routing\":{\"primary\":false,\"state\":\"STARTED\"},\"segments\":{\"_0\":{\"num_docs\":1},\"_1\":{\"num_docs\":2}}}]}}}}"
+        );
+        final ClusterInfo info = collect(100, "idx-live", ".ds-logs-000001", ".ds-logs-000002", "idx-settled", "idx-replica-only");
+        final List<Finding> findings = List.of(
+            referenced(".ds-logs-000001", 0, "_1.cfs"),
+            referenced(".ds-logs-000002", 0, "_1.cfs"),
+            referenced("idx-live", 0, "_9.cfs"),
+            referenced("idx-live", 1, "_2.cfs")
+        );
+        final SnapshotRef clean = new SnapshotRef("clean-one", "u", null, 0L, null);
+        final Report noClean = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            findings,
+            List.of(
+                summary(".ds-logs-000001", Set.of(0), null),
+                summary(".ds-logs-000002", Set.of(0), clean),
+                summary("idx-live", Set.of(0, 1), null)
+            )
+        );
+        final var byIndex = noClean.indexSummaries().stream().collect(Collectors.toMap(IndexSummary::indexName, x -> x));
+
+        // Rolled-over backing index, bad segment still on a primary that has other segments: merge directly, and it is a priority.
+        final var rolledOver = ForceMergeAdvice.adviseFor(noClean, byIndex.get(".ds-logs-000001"));
+        assertThat(rolledOver.verdict(), equalTo(ForceMergeAdvice.Verdict.FORCE_MERGE_WOULD_HELP));
+        final String rolledOverText = String.join("\n", rolledOver.lines());
+        assertThat(rolledOverText, containsString("not the write index"));
+        assertThat(rolledOverText, containsString("PRIORITY: no clean snapshot"));
+        assertThat(rolledOverText, containsString("POST /.ds-logs-000001/_forcemerge?max_num_segments=1&wait_for_completion=false"));
+        assertThat(rolledOverText, not(containsString("_rollover")));
+
+        // The write index needs a rollover first, and a clean snapshot lowers the priority rather than the verdict.
+        final var writeIndex = ForceMergeAdvice.adviseFor(noClean, byIndex.get(".ds-logs-000002"));
+        assertThat(writeIndex.verdict(), equalTo(ForceMergeAdvice.Verdict.FORCE_MERGE_WOULD_HELP));
+        final String writeIndexText = String.join("\n", writeIndex.lines());
+        assertThat(writeIndexText, containsString("this IS the write index: POST /logs/_rollover first"));
+        assertThat(writeIndexText, containsString("a clean snapshot exists (clean-one)"));
+        assertThat(writeIndexText, not(containsString("PRIORITY")));
+
+        // idx-live: shard 0's bad file _9 is not on the primary (merged away) but shard 1's _2 is the primary's only segment.
+        final var plain = ForceMergeAdvice.adviseFor(noClean, byIndex.get("idx-live"));
+        assertThat(plain.verdict(), equalTo(ForceMergeAdvice.Verdict.FORCE_MERGE_IS_NO_OP));
+
+        // Gone from every copy but the stub cluster has an unassigned shard, so a stale copy might still have it: not yet safe.
+        final Report goneButUnsettled = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-live", 0, "_9.cfs")),
+            List.of(summary("idx-live", Set.of(0), null))
+        );
+        final var unsettled = ForceMergeAdvice.adviseFor(goneButUnsettled, goneButUnsettled.indexSummaries().get(0));
+        assertThat(unsettled.verdict(), equalTo(ForceMergeAdvice.Verdict.NOT_YET_SAFE));
+        assertThat(String.join("\n", unsettled.lines()), containsString("not all STARTED"));
+
+        // Gone from every copy and everything STARTED: nothing left to do but refresh the metadata.
+        final Report goneAndSettled = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-settled", 0, "_9.cfs")),
+            List.of(summary("idx-settled", Set.of(0), null))
+        );
+        assertThat(
+            ForceMergeAdvice.adviseFor(goneAndSettled, goneAndSettled.indexSummaries().get(0)).verdict(),
+            equalTo(ForceMergeAdvice.Verdict.ALREADY_MERGED_AWAY)
+        );
+
+        // The primary no longer has the segment but a replica does: not "already merged away", because a promotion would bring it back.
+        final Report replicaHolds = new Report(
+            "cluster-1",
+            null,
+            null,
+            info,
+            Map.of(),
+            List.of(referenced("idx-replica-only", 0, "_0.cfs")),
+            List.of(summary("idx-replica-only", Set.of(0), null))
+        );
+        final var replicaOnly = ForceMergeAdvice.adviseFor(replicaHolds, replicaHolds.indexSummaries().get(0));
+        assertThat(replicaOnly.verdict(), equalTo(ForceMergeAdvice.Verdict.FORCE_MERGE_WOULD_HELP));
+        final String replicaOnlyText = String.join("\n", replicaOnly.lines());
+        assertThat(replicaOnlyText, containsString("on [replica]"));
+        assertThat(replicaOnlyText, containsString("would snapshot the bad blob again if promoted"));
+
+        // No live cluster information, or the index absent from the cluster: not applicable.
+        final Report offline = new Report("cluster-1", null, null, null, Map.of(), findings, noClean.indexSummaries());
+        assertThat(
+            ForceMergeAdvice.adviseFor(offline, offline.indexSummaries().get(0)).verdict(),
+            equalTo(ForceMergeAdvice.Verdict.NOT_APPLICABLE)
+        );
+
+        // The advice appears in the formatted report and in the cross-cluster overview.
+        assertThat(CorruptBlobAnalyser.format(noClean), containsString("force-merge mitigation: FORCE_MERGE_WOULD_HELP"));
+        assertThat(
+            ForceMergeAdvice.overview(noClean).get(ForceMergeAdvice.Verdict.FORCE_MERGE_WOULD_HELP),
+            equalTo(List.of("cluster-1 .ds-logs-000001 (no clean snapshot)", "cluster-1 .ds-logs-000002"))
+        );
+    }
+
     public void testCollectsClusterAndIndexInformation() {
         serveLiveIndex("idx-live", null, true);
         serveLiveIndex(".ds-logs-000001", "logs", true);
@@ -197,7 +346,8 @@ public class ClusterInfoCollectorTests extends ESTestCase {
         routes.put("/_resolve/index/idx-gone", "{\"indices\":[],\"aliases\":[],\"data_streams\":[]}");
         routes.put(
             "/_data_stream/logs",
-            "{\"data_streams\":[{\"name\":\"logs\",\"ilm_policy\":\"logs\",\"next_generation_managed_by\":\"Index Lifecycle Management\"}]}"
+            "{\"data_streams\":[{\"name\":\"logs\",\"ilm_policy\":\"logs\",\"next_generation_managed_by\":\"Index Lifecycle Management\","
+                + "\"indices\":[{\"index_name\":\".ds-logs-000001\"},{\"index_name\":\".ds-logs-000002\"}]}]}"
         );
 
         final ClusterInfo info = collect(100, "idx-live", "idx-gone", ".ds-logs-000001");
@@ -247,6 +397,12 @@ public class ClusterInfoCollectorTests extends ESTestCase {
 
         assertThat(info.liveIndices().get(".ds-logs-000001").dataStream(), equalTo("logs"));
         assertThat(info.dataStreams().get("logs").managedBy(), equalTo("Index Lifecycle Management"));
+        // The write index is the last backing index, so .ds-logs-000001 has been rolled over.
+        assertThat(info.dataStreams().get("logs").writeIndex(), equalTo(".ds-logs-000002"));
+        assertThat(info.dataStreams().get("logs").backingIndexCount(), equalTo(2));
+        final StringBuilder indexLine = new StringBuilder();
+        ClusterInfoFormatter.formatIndexLine(indexLine, info, ".ds-logs-000001");
+        assertThat(indexLine.toString(), containsString("not the write index (write index is .ds-logs-000002)"));
 
         // Safety: only GETs, always with the management header and credentials, and never the expensive or mutating endpoints.
         assertThat(badRequests, empty());

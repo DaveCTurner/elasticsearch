@@ -62,14 +62,22 @@ Code (all on branch `2026/12/22/azure-corruption-investigation`, in `server/` te
 
 ### Inputs
 
-1. **Repository metadata copy**, laid out under `<root>/snapshots/<clusterId>/` for each repository, mirroring the corrupt blob paths.
-   Needed per repository: `index.latest`, the latest root `index-N` (`RepositoryData`), and for each shard with a corrupt blob its
-   current `indices/<indexUUID>/<shard>/index-<gen>`. Root `snap-*.dat` (`SnapshotInfo`) and shard `snap-*.dat` are optional. **No data
-   blobs are needed or read.** The copy should be taken after snapshot deletion and SLM retention are frozen, or generations can disagree.
-2. **Corrupt blob list**: one path per line, **prefix mandatory**:
-   `snapshots/<clusterId>/indices/<indexUUID>/<shard>/__<id>[.partN]`. Blank lines and `#` comments are ignored. The last segment of the
-   prefix is the cluster ID. Each distinct prefix is one repository.
-3. Optionally the admin console URL plus an `Authorization` header, to look up live cluster information.
+An **evidence tree**: any directory tree containing, per scanned cluster, the output of the blob CRC scan:
+
+```
+<dir>/results.jsonl             one JSON object per scanned blob: cluster_id, blob, status (OK | CRC_MISMATCH), size, computed, footer, account, container
+<dir>/summary.json              the scan's own coverage/evidence/verdict and per-storage-location counts
+<dir>/metadata-reports/*.jsonl  per-directory outcome of fetching the metadata (rclone exit code, problems)
+<dir>/metadata/<account>/<container>/snapshots/<clusterId>/...   repository metadata, mirroring the blob paths
+```
+
+The tool walks the tree for `results.jsonl`, takes the `CRC_MISMATCH` records as the corrupt blobs, and analyses the metadata under
+`metadata/<account>/<container>` next to each. Needed per repository: `index.latest`, the latest root `index-N` (`RepositoryData`), and for
+each shard with a corrupt blob its current `indices/<indexUUID>/<shard>/index-<gen>`. **No data blobs are needed or read.** Each scan
+record's size and footer are cross-checked against the snapshot's record of the file (expected: same length and footer, different content
+CRC), and the scan's own caveats are surfaced as `WARNING` lines (incomplete coverage/metadata, unverified multi-part blobs, non-zero
+exit codes, rclone problems, statuses other than OK/CRC_MISMATCH, summary counts disagreeing with `results.jsonl`, missing summary).
+Optionally the admin console URL plus an `Authorization` header can be given, to look up live cluster information.
 
 ### Running it
 
@@ -77,8 +85,7 @@ Code (all on branch `2026/12/22/azure-corruption-investigation`, in `server/` te
 export CORRUPT_ADMIN_AUTHORIZATION="ApiKey $(security find-generic-password -s ADMIN_EC_API_KEY -w | jq -r .key)"
 
 ./gradlew :server:test --rerun --tests org.elasticsearch.snapshots.CorruptBlobAnalyserRunnerTests \
-  -Dtests.corrupt.repo=/path/to/metadata-root \
-  -Dtests.corrupt.list=/path/to/corrupt-blobs.txt \
+  -Dtests.corrupt.evidence=/path/to/evidence-tree \
   -Dtests.corrupt.report=/path/to/report.txt \
   -Dtests.corrupt.responses_dir=/path/to/responses \
   -Dtests.corrupt.admin_url=https://<admin console>
@@ -93,6 +100,28 @@ export CORRUPT_ADMIN_AUTHORIZATION="ApiKey $(security find-generic-password -s A
 - The auth header is read **only from the environment variable** `CORRUPT_ADMIN_AUTHORIZATION` (full header value), never from a system
   property, so it stays out of the process list and out of Gradle build-scan command lines.
 - The test fails at the end if any repository could not be analysed, after the full report has been written.
+
+### Force-merge mitigation advice
+
+With live inspection on, each affected index gets a `force-merge mitigation:` verdict, and the overview lists them. The idea: a snapshot
+only uploads files in the primary's current commit, so once the primary rewrites the bad segment under a new name, new snapshots stop
+referencing the bad blob. Force-merging to one segment (after a rollover if the index is a data stream's write index) forces that.
+
+Every active copy matters, not just the primary: a replica still holding the bad segment would snapshot the bad blob again if it were
+promoted. So a segment only counts as gone once no active copy holds it **and** the shards are settled (all copies STARTED, the expected
+number of copies present, none relocating, so stale copies get deleted).
+
+- `FORCE_MERGE_WOULD_HELP`: some active copy still holds the bad segment and has other segments. The lines say which copies hold it
+  (and warn if the primary has already dropped it but a replica has not), whether to roll over first, give the `_forcemerge` request (not
+  executed by the tool), warn if there is no replica, and mark `PRIORITY` if no clean snapshot of the index exists. Force-merge runs on every copy.
+- `ALREADY_MERGED_AWAY`: no active copy holds the segment and every shard is settled. Refresh the metadata copy and rerun to confirm a clean
+  snapshot exists.
+- `NOT_YET_SAFE`: no active copy holds it, but a copy is unassigned, relocating or initialising and may still have it. Rerun once green.
+- `FORCE_MERGE_IS_NO_OP`: the bad segment is its copy's only segment.
+- `NOT_APPLICABLE`: index gone, a searchable-snapshot mount, or live segments unavailable.
+
+It does not repair existing snapshots (they stay bad until SLM retention expires them) and deliberately ignores the merge's cost. Whether
+the live copy itself is sound cannot be seen through the API.
 
 ### Output
 
@@ -149,9 +178,6 @@ never written.
 ./gradlew :server:test --tests org.elasticsearch.snapshots.ClusterInfoCollectorTests --tests org.elasticsearch.snapshots.AdminConsoleClusterLocatorTests
 ./gradlew :test:framework:forbiddenApisMain :server:forbiddenApisTest :test:framework:spotlessJavaCheck :server:spotlessJavaCheck
 ```
-
-`CorruptBlobAnalyserIT -Dtests.corrupt.export_dir=<dir>` also exports a synthetic metadata-only repository and a matching prefixed
-`corrupt-blobs.txt`, useful as sample input.
 
 ## Known limitations and unverified assumptions
 

@@ -52,16 +52,17 @@ import java.util.Set;
  * snapshots, and each affected index's live state and segments). Disable it with {@code -Dtests.corrupt.inspect=false}, and cap the
  * number of indices inspected with {@code -Dtests.corrupt.max_indices=N} (default 100).
  *
+ * <p>Alternatively, {@code -Dtests.corrupt.evidence=<dir>} scans a directory tree for {@code results.jsonl} files (blob CRC scan output),
+ * takes the {@code CRC_MISMATCH} records as the corrupt blobs, analyses the metadata under {@code metadata/<account>/<container>} next to
+ * each, cross-checks the scan's size/footer against the snapshot's record, and reports the scan's own coverage caveats.
+ *
  * <p>Gradle may report the test task as up to date if only file contents or the environment changed; add {@code --rerun} to force it.
  */
 public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
 
     public void testRunAnalysis() throws Exception {
-        final String repo = System.getProperty("tests.corrupt.repo");
-        final String list = System.getProperty("tests.corrupt.list");
-        assumeTrue("set tests.corrupt.repo and tests.corrupt.list to run the analysis", repo != null && list != null);
-
-        final List<String> corruptBlobs = CorruptBlobAnalyser.readList(PathUtils.get(list));
+        final String evidence = System.getProperty("tests.corrupt.evidence");
+        assumeTrue("set tests.corrupt.evidence to run the analysis", evidence != null);
 
         final String adminUrl = System.getProperty("tests.corrupt.admin_url");
         final AdminConsoleClusterLocator locator;
@@ -93,25 +94,25 @@ public class CorruptBlobAnalyserRunnerTests extends ESTestCase {
         final String onlyProperty = System.getProperty("tests.corrupt.only", "");
         final Set<String> only = onlyProperty.isBlank() ? Set.of() : Set.of(onlyProperty.split(","));
 
-        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseAll(
-            PathUtils.get(repo),
-            corruptBlobs,
+        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseEvidenceTree(
+            PathUtils.get(evidence),
             only,
             locator,
             collector
         );
+        final int corruptBlobCount = results.stream().mapToInt(r -> r.evidence() == null ? 0 : r.evidence().corruptBlobs().size()).sum();
         final String formatted = (archive == null
             ? ""
             : "== raw API responses saved under " + archive.root() + "/<clusterId>/ (see _manifest.tsv in each)\n")
             + CorruptBlobMultiAnalyser.format(results);
 
-        logger.info("--> read [{}] corrupt blob paths from [{}]; analysis of [{}]:\n{}", corruptBlobs.size(), list, repo, formatted);
+        logger.info("--> [{}] corrupt blob paths from [{}]; analysis:\n{}", corruptBlobCount, evidence, formatted);
         final String reportPath = System.getProperty("tests.corrupt.report");
         if (reportPath != null) {
             Files.writeString(PathUtils.get(reportPath), formatted);
         }
         // The full report has been written; fail afterwards so that a partly failed run is not mistaken for a clean one.
-        final long failed = results.stream().filter(r -> r.report() == null).count();
+        final long failed = results.stream().filter(r -> r.failure() != null).count();
         assertEquals("[" + failed + "] repositories could not be analysed, see the report", 0, failed);
     }
 }

@@ -37,6 +37,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -78,8 +79,21 @@ public class CorruptBlobAnalyser {
         int shard,
         String physicalName,
         Long length,
+        /** the Lucene footer checksum recorded in the shard snapshot metadata (base-36), or null if the blob was not matched */
+        String checksum,
         List<SnapshotRef> snapshots
     ) {}
+
+    /**
+     * What an external scan of the blob store found for one blob: the size and the CRC32 it computed over the content against the CRC32
+     * in the Lucene footer.
+     *
+     * @param status   the scanner's verdict, e.g. {@code CRC_MISMATCH}
+     * @param size     blob size in bytes
+     * @param computed CRC32 computed over the blob content (hex), as reported by the scan
+     * @param footer   CRC32 stored in the blob's Lucene footer (hex)
+     */
+    public record BlobScanResult(String status, Long size, String computed, String footer, String account, String container) {}
 
     /** Per-index roll-up, the main input to deciding what to do. */
     public record IndexSummary(
@@ -97,12 +111,14 @@ public class CorruptBlobAnalyser {
      * @param location     where the cluster lives in the admin console, or null if no lookup was requested or it failed
      * @param locationNote why the lookup failed, or null if it succeeded or was not requested
      * @param clusterInfo  live cluster information gathered through the admin console proxy, or null if not requested or no location
+     * @param scanResults  what the external CRC scan reported for each corrupt blob path, keyed by the path as listed (may be empty)
      */
     public record Report(
         String clusterId,
         ClusterLocation location,
         String locationNote,
         ClusterInfo clusterInfo,
+        Map<String, BlobScanResult> scanResults,
         List<Finding> findings,
         List<IndexSummary> indexSummaries
     ) {}
@@ -135,6 +151,19 @@ public class CorruptBlobAnalyser {
      */
     public Report analyse(List<String> corruptBlobPaths, AdminConsoleClusterLocator locator, ClusterInfoCollector collector)
         throws IOException {
+        return analyse(corruptBlobPaths, locator, collector, Map.of());
+    }
+
+    /**
+     * @param scanResults what an external CRC scan found for the listed blobs, keyed by blob path; used to cross-check the scan against
+     *                    the length and checksum the snapshot metadata recorded for each file
+     */
+    public Report analyse(
+        List<String> corruptBlobPaths,
+        AdminConsoleClusterLocator locator,
+        ClusterInfoCollector collector,
+        Map<String, BlobScanResult> scanResults
+    ) throws IOException {
         final RepositoryData repositoryData = readRepositoryData();
         final Map<String, IndexId> indicesById = new HashMap<>();
         for (IndexId indexId : repositoryData.getIndices().values()) {
@@ -169,7 +198,7 @@ public class CorruptBlobAnalyser {
             final IndexId indexId = indicesById.get(parsed.indexUuid());
             if (indexId == null) {
                 findings.add(
-                    new Finding(path, Classification.INDEX_UNKNOWN, null, parsed.indexUuid(), parsed.shard(), null, null, List.of())
+                    new Finding(path, Classification.INDEX_UNKNOWN, null, parsed.indexUuid(), parsed.shard(), null, null, null, List.of())
                 );
                 continue;
             }
@@ -188,6 +217,7 @@ public class CorruptBlobAnalyser {
                         indexId.getName(),
                         indexId.getId(),
                         parsed.shard(),
+                        null,
                         null,
                         null,
                         List.of()
@@ -220,6 +250,7 @@ public class CorruptBlobAnalyser {
                         parsed.shard(),
                         null,
                         null,
+                        null,
                         List.of()
                     )
                 );
@@ -235,6 +266,7 @@ public class CorruptBlobAnalyser {
                     parsed.shard(),
                     fileInfo.physicalName(),
                     fileInfo.length(),
+                    fileInfo.checksum(),
                     referencing.stream().map(s -> snapshotRef(repositoryData, s)).toList()
                 )
             );
@@ -286,7 +318,7 @@ public class CorruptBlobAnalyser {
             }
             clusterInfo = collector.collect(clusterId, location, indexNames, affectedSnapshotUuids);
         }
-        return new Report(clusterId, location, locationNote, clusterInfo, findings, summaries);
+        return new Report(clusterId, location, locationNote, clusterInfo, scanResults, findings, summaries);
     }
 
     private static SnapshotRef snapshotRef(RepositoryData repositoryData, SnapshotId snapshotId) {
@@ -381,12 +413,52 @@ public class CorruptBlobAnalyser {
         return prefix.substring(prefix.lastIndexOf('/') + 1);
     }
 
-    public static List<String> readList(Path listFile) throws IOException {
-        return Files.readAllLines(listFile)
-            .stream()
-            .map(String::strip)
-            .filter(l -> l.isEmpty() == false && l.startsWith("#") == false)
-            .toList();
+    /**
+     * Cross-checks an external scan of a blob against what the snapshot metadata recorded for the file. The known corruption (a duplicated
+     * 64KiB block replacing another) leaves the length and the footer untouched and only breaks the CRC computed over the content, so a
+     * blob matching that pattern is "consistent with the known corruption" and anything else is flagged as unexpected.
+     */
+    static String describeScan(Finding finding, BlobScanResult scan) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append(scan.status()).append(" size=").append(scan.size()).append(" computed=").append(scan.computed());
+        sb.append(" footer=").append(scan.footer());
+        if (finding.classification() != Classification.REFERENCED || finding.checksum() == null) {
+            return sb.append("; not matched to snapshot metadata, so no cross-check").toString();
+        }
+        final String recorded = hexChecksum(finding.checksum());
+        sb.append("; recorded length=").append(finding.length()).append(" checksum=").append(recorded);
+
+        final boolean multiPart = finding.path().contains(".part");
+        final boolean lengthMatches = multiPart == false && finding.length() != null && finding.length().equals(scan.size());
+        final boolean footerMatches = recorded != null && recorded.equalsIgnoreCase(scan.footer());
+        final boolean crcBroken = scan.computed() != null && scan.computed().equalsIgnoreCase(scan.footer()) == false;
+
+        final List<String> unexpected = new ArrayList<>();
+        if (multiPart) {
+            unexpected.add("multi-part blob: length not compared");
+        } else if (lengthMatches == false) {
+            unexpected.add("length differs from the recorded length (truncation or another fault, not a duplicated block)");
+        }
+        if (footerMatches == false) {
+            unexpected.add("footer differs from the recorded checksum (the blob is not the file the snapshot recorded)");
+        }
+        if (crcBroken == false) {
+            unexpected.add("computed CRC equals the footer (the scan found no mismatch)");
+        }
+        if (unexpected.isEmpty()) {
+            return sb.append("; CONSISTENT with the known corruption: length and footer match the snapshot's record, content CRC does not")
+                .toString();
+        }
+        return sb.append("; UNEXPECTED: ").append(String.join("; ", unexpected)).toString();
+    }
+
+    /** Lucene footer checksums are recorded in snapshot metadata as base-36 longs; scans report them as 8 hex digits. */
+    static String hexChecksum(String base36) {
+        try {
+            return String.format(Locale.ROOT, "%08x", Long.parseLong(base36, Character.MAX_RADIX));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     public static String format(Report report) {
@@ -430,6 +502,10 @@ public class CorruptBlobAnalyser {
                 sb.append("  ").append(liveMatch);
             }
             sb.append('\n');
+            final BlobScanResult scan = report.scanResults().get(f.path());
+            if (scan != null) {
+                sb.append("   scan: ").append(describeScan(f, scan)).append('\n');
+            }
         }
         sb.append("== per-index summary\n");
         for (IndexSummary s : report.indexSummaries()) {
@@ -445,6 +521,9 @@ public class CorruptBlobAnalyser {
                 .append('\n');
             if (report.clusterInfo() != null) {
                 ClusterInfoFormatter.formatIndexLine(sb, report.clusterInfo(), s.indexName());
+                final ForceMergeAdvice.Advice advice = ForceMergeAdvice.adviseFor(report, s);
+                sb.append("   force-merge mitigation: ").append(advice.verdict()).append('\n');
+                advice.lines().forEach(l -> sb.append("      ").append(l).append('\n'));
             }
         }
         return sb.toString();

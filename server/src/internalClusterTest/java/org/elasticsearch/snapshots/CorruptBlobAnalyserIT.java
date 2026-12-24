@@ -133,22 +133,6 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
         final String prefix = "snapshots/" + clusterId + "/";
         final List<String> listed = corrupt.stream().map(p -> prefix + p).toList();
 
-        // Optionally export a metadata-only copy (no data blobs) and the corrupt list, as sample input for CorruptBlobAnalyserRunnerTests.
-        final String exportDir = System.getProperty("tests.corrupt.export_dir");
-        if (exportDir != null) {
-            final Path target = Path.of(exportDir);
-            try (Stream<Path> files = Files.walk(repoPath)) {
-                for (Path p : files.filter(Files::isRegularFile).toList()) {
-                    if (p.getFileName().toString().startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
-                        final Path dest = target.resolve(repoPath.relativize(p).toString());
-                        Files.createDirectories(dest.getParent());
-                        Files.copy(p, dest);
-                    }
-                }
-            }
-            Files.write(target.resolve("corrupt-blobs.txt"), listed);
-        }
-
         final Report report = new CorruptBlobAnalyser(repoPath).analyse(listed);
         logger.info("--> analysis report:\n{}", CorruptBlobAnalyser.format(report));
 
@@ -237,62 +221,121 @@ public class CorruptBlobAnalyserIT extends AbstractSnapshotIntegTestCase {
         assertThat(lookupFailed.findings(), equalTo(report.findings()));
         assertThat(CorruptBlobAnalyser.format(lookupFailed), containsString("== deployment lookup failed"));
 
-        // Many repositories: each one's metadata sits under <root>/snapshots/<clusterId>/, mirroring the corrupt blob paths. A repository
-        // whose metadata is missing, and a malformed line, are reported against themselves without stopping the others.
-        final Path mirror = createTempDir();
+        // Many repositories, laid out as the blob scanner leaves them: <dir>/results.jsonl (+ summary.json) next to
+        // <dir>/metadata/<account>/<container>/snapshots/<clusterId>/. Cases: a consistent scan, a scan that disagrees with the snapshot's
+        // record plus an unknown status and an incomplete summary, a scan with no summary, a scan that found nothing, and a scan whose
+        // metadata was never fetched.
+        final Path evidence = createTempDir();
         final String clusterA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         final String clusterB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        final String clusterClean = "dddddddddddddddddddddddddddddddd";
         final String clusterMissing = "cccccccccccccccccccccccccccccccc";
-        try (Stream<Path> files = Files.walk(repoPath)) {
-            for (Path p : files.filter(Files::isRegularFile).toList()) {
-                if (p.getFileName().toString().startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
-                    for (String cluster : List.of(clusterA, clusterB)) {
-                        final Path dest = mirror.resolve("snapshots").resolve(cluster).resolve(repoPath.relativize(p).toString());
-                        Files.createDirectories(dest.getParent());
-                        Files.copy(p, dest);
+        final Map<String, Finding> referenced = new HashMap<>();
+        for (Finding f : report.findings()) {
+            if (f.classification() == Classification.REFERENCED) {
+                referenced.put(f.path().substring(prefix.length()), f);
+            }
+        }
+        final String okLine = "{\"cluster_id\":\"x\",\"blob\":\"snapshots/x/indices/u/0/__ok\",\"status\":\"OK\",\"size\":1,"
+            + "\"computed\":\"00000001\",\"footer\":\"00000001\",\"account\":\"acct\",\"container\":\"cont\"}";
+        for (String cluster : List.of(clusterA, clusterB, clusterClean, clusterMissing)) {
+            final Path dir = evidence.resolve("region").resolve(cluster);
+            Files.createDirectories(dir);
+            final List<String> lines = new ArrayList<>();
+            lines.add(okLine);
+            if (cluster.equals(clusterClean) == false) {
+                for (String blob : corrupt) {
+                    final Finding f = referenced.get(blob);
+                    // A is consistent with the snapshot's record; B claims a different size and footer; the rest are arbitrary.
+                    final long size = f == null ? 5 : cluster.equals(clusterB) ? f.length() + 1 : f.length();
+                    final String footer = f == null ? "00000002"
+                        : cluster.equals(clusterB) ? "ffffffff"
+                        : CorruptBlobAnalyser.hexChecksum(f.checksum());
+                    lines.add(
+                        "{\"cluster_id\":\""
+                            + cluster
+                            + "\",\"blob\":\"snapshots/"
+                            + cluster
+                            + "/"
+                            + blob
+                            + "\",\"status\":\"CRC_MISMATCH\",\"size\":"
+                            + size
+                            + ",\"computed\":\"00000003\",\"footer\":\""
+                            + footer
+                            + "\",\"account\":\"acct\",\"container\":\"cont\"}"
+                    );
+                }
+            }
+            if (cluster.equals(clusterB)) {
+                lines.add(okLine.replace("\"OK\"", "\"READ_ERROR\"").replace("__ok", "__broken"));
+            }
+            Files.write(dir.resolve("results.jsonl"), lines);
+            if (cluster.equals(clusterB) == false) {
+                Files.writeString(
+                    dir.resolve("summary.json"),
+                    "{\"cluster_id\":\""
+                        + cluster
+                        + "\",\"verdict\":\"v\",\"coverage\":\"complete\",\"evidence\":\"complete\",\"storage_locations\":["
+                        + "{\"account\":\"acct\",\"container\":\"cont\",\"status\":\"s\",\"coverage\":\"complete\","
+                        + "\"metadata\":\"complete\",\"exit_code\":0,\"scanned\":1,\"listed\":{\"unverified_parts\":0}}]}"
+                );
+            }
+            if (cluster.equals(clusterMissing) == false) {
+                final Path metadata = dir.resolve("metadata").resolve("acct").resolve("cont").resolve("snapshots").resolve(cluster);
+                try (Stream<Path> files = Files.walk(repoPath)) {
+                    for (Path p : files.filter(Files::isRegularFile).toList()) {
+                        if (p.getFileName().toString().startsWith(BlobStoreRepository.UPLOADED_DATA_BLOB_PREFIX) == false) {
+                            final Path dest = metadata.resolve(repoPath.relativize(p).toString());
+                            Files.createDirectories(dest.getParent());
+                            Files.copy(p, dest);
+                        }
                     }
                 }
             }
         }
-        final List<String> manyRepos = new ArrayList<>();
-        for (String cluster : List.of(clusterA, clusterB, clusterMissing)) {
-            corrupt.forEach(p -> manyRepos.add("snapshots/" + cluster + "/" + p));
-        }
-        manyRepos.add("not/a/blob/path");
 
-        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseAll(
-            mirror,
-            manyRepos,
+        final List<CorruptBlobMultiAnalyser.ClusterResult> results = CorruptBlobMultiAnalyser.analyseEvidenceTree(
+            evidence,
             Set.of(),
             null,
             null
         );
         assertThat(results, hasSize(4));
         for (var result : results) {
-            if (result.prefix().endsWith(clusterA) || result.prefix().endsWith(clusterB)) {
+            final String text = CorruptBlobMultiAnalyser.format(List.of(result));
+            if (result.prefix().endsWith(clusterA)) {
                 assertThat(result.failure(), equalTo(null));
                 assertThat(result.report().findings(), hasSize(corrupt.size()));
-                assertThat(result.report().clusterId(), equalTo(result.prefix().substring("snapshots/".length())));
+                assertThat(result.report().clusterId(), equalTo(clusterA));
+                assertThat(text, containsString("CONSISTENT with the known corruption"));
+                assertThat(text, not(containsString("UNEXPECTED")));
+                // The only caveat is that the fixture has no metadata-reports directory.
+                assertThat(text, containsString("WARNING: no metadata-reports found"));
+                assertThat(text, not(containsString("summary.json")));
+            } else if (result.prefix().endsWith(clusterB)) {
+                assertThat(result.failure(), equalTo(null));
+                assertThat(text, containsString("UNEXPECTED"));
+                assertThat(text, not(containsString("CONSISTENT with")));
+                assertThat(text, containsString("no readable summary.json"));
+                assertThat(text, containsString("READ_ERROR=1"));
             } else if (result.prefix().endsWith(clusterMissing)) {
                 assertThat(result.report(), equalTo(null));
                 assertThat(result.failure(), containsString("no metadata directory"));
             } else {
-                assertThat(result.prefix(), equalTo("<unparseable line>"));
-                assertThat(result.failure(), containsString("not a shard data blob path"));
+                assertThat(result.prefix(), containsString(clusterClean));
+                assertThat(result.report(), equalTo(null));
+                assertThat(result.failure(), equalTo(null));
+                assertThat(text, containsString("scan found NO corrupt blobs"));
             }
         }
         final String overview = CorruptBlobMultiAnalyser.format(results);
-        assertThat(overview, containsString("== OVERVIEW: 4 repositories, 2 analysed, 2 failed"));
+        assertThat(overview, containsString("== OVERVIEW: 4 repositories, 2 analysed, 1 failed, 1 with no corrupt blobs"));
         assertThat(overview, containsString("== FAILED repositories (not analysed)"));
-        assertThat(overview, containsString(clusterA));
-        assertThat(overview, containsString(clusterB));
+        assertThat(overview, containsString("scan evidence has caveats"));
 
         // Rerunning just one repository.
-        final var onlyB = CorruptBlobMultiAnalyser.analyseAll(mirror, manyRepos, Set.of(clusterB), null, null);
-        assertThat(
-            onlyB.stream().filter(r -> r.report() != null).map(r -> r.report().clusterId()).toList(),
-            equalTo(List.of("snapshots/" + clusterB).stream().map(x -> clusterB).toList())
-        );
+        final var onlyB = CorruptBlobMultiAnalyser.analyseEvidenceTree(evidence, Set.of(clusterB), null, null);
+        assertThat(onlyB.stream().filter(r -> r.report() != null).map(r -> r.report().clusterId()).toList(), equalTo(List.of(clusterB)));
 
         // The prefix is mandatory: a bare repository-relative path is rejected, not silently accepted.
         expectThrows(IllegalArgumentException.class, () -> new CorruptBlobAnalyser(repoPath).analyse(corrupt));

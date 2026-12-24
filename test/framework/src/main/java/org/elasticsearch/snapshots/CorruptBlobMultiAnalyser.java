@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -24,11 +25,9 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * THROWAWAY incident tooling (do not merge): runs {@link CorruptBlobAnalyser} over many repositories at once.
- *
- * <p>Corrupt blob paths carry a prefix such as {@code snapshots/<clusterId>}; each distinct prefix is a separate repository whose
- * metadata is expected at {@code <metadataRoot>/<prefix>/} (so that the layout mirrors the known-corrupt blob paths). As a convenience,
- * if the list has only one prefix and there is no such directory, {@code metadataRoot} itself is taken to be that repository's root.
+ * THROWAWAY incident tooling (do not merge): runs {@link CorruptBlobAnalyser} over every repository found in an evidence tree (see
+ * {@link EvidenceScan} for the layout), cross-checking the blob scan's findings against the repository metadata next to each
+ * {@code results.jsonl}.
  *
  * <p>A problem with one repository (missing or unreadable metadata, an unexpected exception) is recorded against it and never stops
  * the others from being analysed.
@@ -42,48 +41,50 @@ public final class CorruptBlobMultiAnalyser {
      * @param report  the analysis, or null if it failed
      * @param failure why the analysis failed, or null if it succeeded
      */
-    public record ClusterResult(String prefix, Report report, String failure) {}
+    public record ClusterResult(String prefix, Report report, String failure, EvidenceScan.EvidenceGroup evidence) {}
 
     /**
-     * @param only if non-empty, only prefixes whose cluster ID (last path segment) is in this set are analysed; others are skipped
+     * Analyses every {@code results.jsonl} found under {@code evidenceRoot} against the repository metadata next to it, cross-checking
+     * each corrupt blob's scan result against the snapshot's own record of the file. One result per (results file, account, container,
+     * repository prefix); a location whose scan found no corrupt blobs is reported with neither a report nor a failure.
      */
-    public static List<ClusterResult> analyseAll(
-        Path metadataRoot,
-        List<String> corruptBlobPaths,
+    public static List<ClusterResult> analyseEvidenceTree(
+        Path evidenceRoot,
         Set<String> only,
         AdminConsoleClusterLocator locator,
         ClusterInfoCollector collector
-    ) {
-        final Map<String, List<String>> byPrefix = new TreeMap<>();
+    ) throws IOException {
         final List<ClusterResult> results = new ArrayList<>();
-        for (String blob : corruptBlobPaths) {
-            try {
-                byPrefix.computeIfAbsent(CorruptBlobAnalyser.prefixOf(blob), k -> new ArrayList<>()).add(blob);
-            } catch (IllegalArgumentException e) {
-                // One malformed line must not hide every other repository's results.
-                results.add(new ClusterResult("<unparseable line>", null, e.getMessage()));
+        for (EvidenceScan.EvidenceGroup group : EvidenceScan.scan(evidenceRoot)) {
+            final Map<String, List<String>> byPrefix = new TreeMap<>();
+            for (String blob : group.corruptBlobs()) {
+                try {
+                    byPrefix.computeIfAbsent(CorruptBlobAnalyser.prefixOf(blob), k -> new ArrayList<>()).add(blob);
+                } catch (IllegalArgumentException e) {
+                    results.add(new ClusterResult("<unparseable blob> " + group.label(), null, e.getMessage(), group));
+                }
             }
-        }
-
-        for (Map.Entry<String, List<String>> entry : byPrefix.entrySet()) {
-            final String prefix = entry.getKey();
-            final String clusterId = prefix.substring(prefix.lastIndexOf('/') + 1);
-            if (only.isEmpty() == false && only.contains(clusterId) == false) {
+            final String where = group.label() + " [" + group.account() + "/" + group.container() + "]";
+            if (byPrefix.isEmpty()) {
+                results.add(new ClusterResult(where, null, null, group));
                 continue;
             }
-            try {
-                final Path prefixed = metadataRoot.resolve(prefix);
-                final Path root;
-                if (Files.isDirectory(prefixed)) {
-                    root = prefixed;
-                } else if (byPrefix.size() == 1) {
-                    root = metadataRoot;
-                } else {
-                    throw new IOException("no metadata directory [" + prefixed + "] for prefix [" + prefix + "]");
+            for (Map.Entry<String, List<String>> entry : byPrefix.entrySet()) {
+                final String prefix = entry.getKey();
+                final String clusterId = prefix.substring(prefix.lastIndexOf('/') + 1);
+                if (only.isEmpty() == false && only.contains(clusterId) == false) {
+                    continue;
                 }
-                results.add(new ClusterResult(prefix, new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator, collector), null));
-            } catch (IOException | RuntimeException e) {
-                results.add(new ClusterResult(prefix, null, e.getClass().getSimpleName() + ": " + e.getMessage()));
+                try {
+                    final Path root = group.metadataRoot().resolve(prefix);
+                    if (Files.isDirectory(root) == false) {
+                        throw new IOException("no metadata directory [" + root + "] for prefix [" + prefix + "]");
+                    }
+                    final Report report = new CorruptBlobAnalyser(root).analyse(entry.getValue(), locator, collector, group.scanResults());
+                    results.add(new ClusterResult(prefix, report, null, group));
+                } catch (IOException | RuntimeException e) {
+                    results.add(new ClusterResult(prefix, null, e.getClass().getSimpleName() + ": " + e.getMessage(), group));
+                }
             }
         }
         return results;
@@ -96,13 +97,25 @@ public final class CorruptBlobMultiAnalyser {
         final StringBuilder noGoodSnapshot = new StringBuilder();
         final StringBuilder mountsAtRisk = new StringBuilder();
         final StringBuilder failures = new StringBuilder();
+        final Map<ForceMergeAdvice.Verdict, List<String>> mergeAdvice = new EnumMap<>(ForceMergeAdvice.Verdict.class);
+        final StringBuilder evidenceWarnings = new StringBuilder();
         int ok = 0;
+        int clean = 0;
 
         overview.append("cluster                           blobs  ref  unref  noIdx  noMeta  indices  noGoodSnap  mounts  azurePool\n");
         for (ClusterResult result : results) {
+            if (result.report() == null && result.failure() == null) {
+                clean++;
+                details.append("==== ").append(result.prefix()).append(": scan found NO corrupt blobs\n");
+                appendEvidence(details, result);
+                details.append('\n');
+                continue;
+            }
             if (result.report() == null) {
                 failures.append("   ").append(result.prefix()).append(": ").append(result.failure()).append('\n');
-                details.append("==== ").append(result.prefix()).append(": FAILED: ").append(result.failure()).append("\n\n");
+                details.append("==== ").append(result.prefix()).append(": FAILED: ").append(result.failure()).append('\n');
+                appendEvidence(details, result);
+                details.append('\n');
                 continue;
             }
             ok++;
@@ -122,6 +135,7 @@ public final class CorruptBlobMultiAnalyser {
                         .append('\n');
                 }
             }
+            ForceMergeAdvice.overview(report).forEach((v, l) -> mergeAdvice.computeIfAbsent(v, k -> new ArrayList<>()).addAll(l));
             final int mounts = report.clusterInfo() == null ? 0 : report.clusterInfo().mounts().size();
             if (report.clusterInfo() != null) {
                 for (MountInfo mount : report.clusterInfo().mounts()) {
@@ -152,23 +166,50 @@ public final class CorruptBlobMultiAnalyser {
                     azurePool(report)
                 )
             );
-            details.append("==== ").append(result.prefix()).append('\n').append(CorruptBlobAnalyser.format(report)).append('\n');
+            details.append("==== ").append(result.prefix()).append('\n');
+            appendEvidence(details, result);
+            details.append(CorruptBlobAnalyser.format(report)).append('\n');
+            if (result.evidence() != null && result.evidence().warnings().isEmpty() == false) {
+                evidenceWarnings.append("   ").append(report.clusterId()).append(": ").append(result.evidence().warnings().size());
+                evidenceWarnings.append(" warning(s), see its section below\n");
+            }
         }
 
         final StringBuilder out = new StringBuilder();
         out.append("== OVERVIEW: ").append(results.size()).append(" repositories, ").append(ok).append(" analysed, ");
-        out.append(results.size() - ok).append(" failed\n");
+        out.append(results.size() - ok - clean).append(" failed, ").append(clean).append(" with no corrupt blobs\n");
         out.append(overview);
         if (noGoodSnapshot.length() > 0) {
             out.append("== indices with NO unaffected SUCCESS snapshot (need a live copy or salvage)\n").append(noGoodSnapshot);
         }
+        if (mergeAdvice.isEmpty() == false) {
+            out.append(
+                "== force-merge to one segment (after a rollover if it is the write index): can it mitigate? (see each index below)\n"
+            );
+            mergeAdvice.forEach((v, l) -> l.forEach(i -> out.append("   ").append(v).append(": ").append(i).append('\n')));
+        }
         if (mountsAtRisk.length() > 0) {
             out.append("== searchable-snapshot indices reading affected snapshots (live exposure)\n").append(mountsAtRisk);
+        }
+        if (evidenceWarnings.length() > 0) {
+            out.append("== repositories whose scan evidence has caveats (do not treat the findings as complete)\n")
+                .append(evidenceWarnings);
         }
         if (failures.length() > 0) {
             out.append("== FAILED repositories (not analysed)\n").append(failures);
         }
         return out.append('\n').append(details).toString();
+    }
+
+    private static void appendEvidence(StringBuilder out, ClusterResult result) {
+        final EvidenceScan.EvidenceGroup evidence = result.evidence();
+        if (evidence == null) {
+            return;
+        }
+        out.append("   evidence: ").append(evidence.resultsDir()).append('\n');
+        out.append("   scan records by status: ").append(evidence.statusCounts()).append('\n');
+        evidence.notes().forEach(n -> out.append("   ").append(n).append('\n'));
+        evidence.warnings().forEach(w -> out.append("   WARNING: ").append(w).append('\n'));
     }
 
     private static String azurePool(Report report) {

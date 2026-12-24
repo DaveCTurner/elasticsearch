@@ -205,7 +205,15 @@ final class ClusterInfoFormatter {
             sb.append(" dataStream=").append(live.dataStream());
             if (ds != null) {
                 sb.append("{managedBy=").append(ds.managedBy()).append(", ilm=").append(ds.ilmPolicy());
-                sb.append(", lifecycle=").append(ds.lifecycle()).append('}');
+                sb.append(", lifecycle=").append(ds.lifecycle());
+                if (ds.writeIndex() == null) {
+                    sb.append(", WRITE INDEX UNKNOWN");
+                } else if (ds.writeIndex().equals(live.name())) {
+                    sb.append(", THIS IS THE WRITE INDEX (still receiving writes)");
+                } else {
+                    sb.append(", not the write index (write index is ").append(ds.writeIndex()).append(')');
+                }
+                sb.append('}');
             }
         }
         if (live.ilmPolicy() != null) {
